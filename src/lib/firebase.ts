@@ -42,7 +42,23 @@ import {
 } from './firebaseGateway';
 import { isSandboxActive } from './sandbox';
 import { archivedRollsCacheKey } from './localCache';
-import { FoilRoll, StockCutRecord, CutHistoryItem, PuSandwichCutRecord, CycleCountSession, SOAuditLogItem } from '../types';
+import {
+  FoilRoll,
+  StockCutRecord,
+  CutHistoryItem,
+  PuSandwichCutRecord,
+  CycleCountSession,
+  SOAuditLogItem,
+  ChangeLogEntry,
+  StaffRole,
+  StaffRoleProfile,
+} from '../types';
+import {
+  enqueuePendingChangeLog,
+  loadPendingChangeLogs,
+  removePendingChangeLog,
+} from '../utils/changeLogger';
+import { emailToRoleDocId, normalizeEmail } from '../utils/auth';
 import { normalizePattern } from '../utils/soFormatter';
 import { isCycleCountRecord, signedTotalDeducted } from '../utils/cutDeduction';
 import { summarizeRollDeduction } from '../utils/integrityCheck';
@@ -54,6 +70,58 @@ import {
   normalizeLotRollPart,
   normalizePatternForMatch,
 } from '../utils/rollIdentity';
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
 
 // User's custom configuration as requested
 export const USER_FIREBASE_CONFIG = {
@@ -3011,6 +3079,258 @@ export function subscribeSOAuditLogs(
     return () => {};
   }
 }
+
+// --- Change Log (Audit Trail ครอบคลุมทุกการกระทำ & แยกสิทธิ์ Admin/Staff) --------
+
+export const CHANGE_LOGS_COLLECTION = 'change_logs';
+export const STAFF_ROLES_COLLECTION = 'staff_roles';
+
+let changeLogRetryTimer: ReturnType<typeof setTimeout> | null = null;
+const CHANGE_LOG_RETRY_DELAY_MS = 30_000;
+
+function scheduleChangeLogFlush(): void {
+  if (changeLogRetryTimer) return;
+  try {
+    changeLogRetryTimer = setTimeout(() => {
+      changeLogRetryTimer = null;
+      void flushChangeLogQueue();
+    }, CHANGE_LOG_RETRY_DELAY_MS);
+  } catch {
+    changeLogRetryTimer = null;
+  }
+}
+
+function normalizeChangeLogPayload(entry: ChangeLogEntry): ChangeLogEntry {
+  const authEmail = normalizeEmail(auth?.currentUser?.email);
+  // กฎ Firestore Rules บังคับว่า actorEmail ต้องตรงกับผู้ล็อกอินจริง
+  const effectiveEmail = authEmail || normalizeEmail(entry.actorEmail) || 'unknown@local';
+  const base: ChangeLogEntry = {
+    id: entry.id,
+    timestamp: entry.timestamp,
+    dateKey: entry.dateKey,
+    action: entry.action,
+    module: entry.module,
+    visibilityScope: entry.visibilityScope,
+    targetId: entry.targetId,
+    targetLabel: entry.targetLabel,
+    actorEmail: effectiveEmail,
+    actorName: entry.actorName,
+    actorRole: entry.actorRole,
+    changes: entry.changes || [],
+    summary: entry.summary,
+  };
+  if (entry.reason && entry.reason.trim()) {
+    base.reason = entry.reason.trim();
+  }
+  return base;
+}
+
+export async function flushChangeLogQueue(): Promise<void> {
+  if (!db) return;
+  const pending = loadPendingChangeLogs();
+  if (pending.length === 0) return;
+
+  for (const item of pending) {
+    try {
+      const payload = normalizeChangeLogPayload(item);
+      await setDoc(doc(db, CHANGE_LOGS_COLLECTION, payload.id), sanitizeForFirestore(payload));
+      removePendingChangeLog(item.id);
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      const msg = String(err?.message || '');
+      if (code === 'permission-denied' || msg.includes('Missing or insufficient permissions')) {
+        // Terminal rule rejection — ลบออกจากคิว retry เพื่อไม่ให้วนลูปยิงซ้ำไม่รู้จบ
+        removePendingChangeLog(item.id);
+        console.warn('⚠️ [Firestore] Change log permanently rejected by rules:', msg);
+      } else {
+        console.warn('⚠️ [Firestore] Change log retry deferred:', msg);
+      }
+    }
+  }
+
+  if (loadPendingChangeLogs().length > 0) {
+    scheduleChangeLogFlush();
+  }
+}
+
+export async function saveChangeLogInFirestore(entry: ChangeLogEntry): Promise<void> {
+  if (!db) return;
+  const payload = normalizeChangeLogPayload(entry);
+  try {
+    await setDoc(doc(db, CHANGE_LOGS_COLLECTION, payload.id), sanitizeForFirestore(payload));
+    removePendingChangeLog(payload.id);
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '');
+    if (code === 'permission-denied' || msg.includes('Missing or insufficient permissions')) {
+      // Rules บนฐานข้อมูลหลัก (default) อาจยังไม่ได้อัปเดต — เก็บไว้ในเครื่องชั่วคราวโดยไม่พ่น console.error ซ้ำ
+      console.warn('⚠️ [Firestore] Change log permission-denied (stored locally until rules are published):', msg);
+      return;
+    }
+    enqueuePendingChangeLog(payload);
+    scheduleChangeLogFlush();
+  }
+}
+
+/**
+ * ติดตาม Change Logs แบบ Real-time โดยกรองขอบเขตตามระดับสิทธิ์ตั้งแต่ระดับ Query:
+ * - Visitor: ไม่ดึงข้อมูล
+ * - Staff: คิวรีเฉพาะ visibilityScope === 'staff_visible' (สอดคล้องกับ Firestore Rules)
+ * - Admin: ดึงข้อมูลทั้งหมดในระบบ
+ */
+export function subscribeChangeLogs(
+  role: StaffRole,
+  onUpdate: (logs: ChangeLogEntry[]) => void,
+  onError?: (err: any) => void
+): () => void {
+  if (!db || role === 'visitor') {
+    return () => {};
+  }
+
+  let fallbackUnsub: (() => void) | null = null;
+  let active = true;
+
+  const sortAndDeliver = (snapshot: any) => {
+    const items = snapshot.docs.map((docSnap: any) => ({
+      ...docSnap.data(),
+      id: docSnap.id,
+    })) as ChangeLogEntry[];
+    items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    onUpdate(items);
+  };
+
+  try {
+    const primaryQuery =
+      role === 'admin'
+        ? query(collection(db, CHANGE_LOGS_COLLECTION), orderBy('timestamp', 'desc'), limit(400))
+        : query(
+            collection(db, CHANGE_LOGS_COLLECTION),
+            where('visibilityScope', '==', 'staff_visible'),
+            orderBy('timestamp', 'desc'),
+            limit(250)
+          );
+
+    const primaryUnsub = onSnapshot(
+      primaryQuery,
+      sortAndDeliver,
+      (err: any) => {
+        const msg = String(err?.message || '');
+        const code = String(err?.code || '');
+        // หาก composite index ของ staff_visible + timestamp ยังไม่พร้อม ให้ fallback เป็น query เดี่ยวแล้วเรียงในเครื่อง
+        if (
+          role === 'staff' &&
+          active &&
+          (code === 'failed-precondition' || msg.includes('index'))
+        ) {
+          console.warn('⚠️ [Firestore] Falling back to unordered staff change_logs query:', msg);
+          const fallbackQuery = query(
+            collection(db, CHANGE_LOGS_COLLECTION),
+            where('visibilityScope', '==', 'staff_visible'),
+            limit(250)
+          );
+          fallbackUnsub = onSnapshot(
+            fallbackQuery,
+            sortAndDeliver,
+            (fallbackErr) => {
+              console.warn('⚠️ [Firestore] fallback change_logs listener error:', fallbackErr);
+              if (onError) onError(fallbackErr);
+            }
+          );
+          return;
+        }
+        console.warn('⚠️ [Firestore] change_logs listener note:', msg);
+        if (onError) onError(err);
+      }
+    );
+
+    return () => {
+      active = false;
+      primaryUnsub();
+      if (fallbackUnsub) fallbackUnsub();
+    };
+  } catch (err: any) {
+    console.warn('⚠️ [Firestore] Exception initializing change_logs listener:', err);
+    return () => {};
+  }
+}
+
+// --- Staff Roles Directory (RBAC: Admin, Staff, Visitor) ----------------------
+
+export function subscribeStaffRoles(
+  currentEmail: string | null | undefined,
+  isAdminUser: boolean,
+  onUpdate: (roles: StaffRoleProfile[]) => void,
+  onError?: (err: any) => void
+): () => void {
+  const cleanEmail = normalizeEmail(currentEmail);
+  if (!db || !cleanEmail) return () => {};
+
+  try {
+    const q = isAdminUser
+      ? query(collection(db, STAFF_ROLES_COLLECTION))
+      : query(collection(db, STAFF_ROLES_COLLECTION), where('email', '==', cleanEmail));
+
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list = snapshot.docs.map((docSnap) => ({
+          ...docSnap.data(),
+          id: docSnap.id,
+        })) as StaffRoleProfile[];
+        list.sort((a, b) => (a.email || '').localeCompare(b.email || ''));
+        onUpdate(list);
+      },
+      (err: any) => {
+        const msg = String(err?.message || '');
+        console.warn('⚠️ [Firestore] staff_roles listener note:', msg);
+        if (onError) onError(err);
+      }
+    );
+  } catch (err: any) {
+    console.warn('⚠️ [Firestore] Exception initializing staff_roles listener:', err);
+    return () => {};
+  }
+}
+
+export async function saveStaffRoleInFirestore(
+  input: Omit<StaffRoleProfile, 'id' | 'updatedAt' | 'updatedBy'> & {
+    id?: string;
+    updatedAt?: string;
+    updatedBy?: string;
+  }
+): Promise<StaffRoleProfile> {
+  const cleanEmail = normalizeEmail(input.email);
+  const roleId = input.id || emailToRoleDocId(cleanEmail);
+  const actor = normalizeEmail(auth?.currentUser?.email) || normalizeEmail(input.updatedBy) || 'admin';
+
+  const profile: StaffRoleProfile = {
+    id: roleId,
+    email: cleanEmail,
+    role: input.role,
+    isActive: Boolean(input.isActive),
+    updatedAt: input.updatedAt || new Date().toISOString(),
+    updatedBy: actor,
+    ...(input.displayName && input.displayName.trim()
+      ? { displayName: input.displayName.trim().slice(0, 120) }
+      : {}),
+  };
+
+  try {
+    await setDoc(doc(db, STAFF_ROLES_COLLECTION, roleId), sanitizeForFirestore(profile));
+    return profile;
+  } catch (err: any) {
+    handleFirestoreError(err, OperationType.WRITE, `${STAFF_ROLES_COLLECTION}/${roleId}`);
+  }
+}
+
+export async function deleteStaffRoleInFirestore(roleId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, STAFF_ROLES_COLLECTION, roleId));
+  } catch (err: any) {
+    handleFirestoreError(err, OperationType.DELETE, `${STAFF_ROLES_COLLECTION}/${roleId}`);
+  }
+}
+
 export async function saveReservationRecordInFirestore(record: StockCutRecord): Promise<void> {
   if (!db) return;
   const safeRecord: StockCutRecord = {

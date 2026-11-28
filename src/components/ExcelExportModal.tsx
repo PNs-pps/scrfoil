@@ -3,25 +3,22 @@ import {
   X, 
   FileSpreadsheet, 
   Download, 
-  Calendar, 
   CheckCircle2, 
   Layers, 
-  Calculator, 
-  ShoppingBag, 
-  FileText,
-  Clock,
+  Package,
+  Factory,
   Sparkles,
-  ArrowRight,
   ArrowLeft
 } from 'lucide-react';
 import { FoilRoll, StockCutRecord, PuSandwichCutRecord } from '../types';
 import { 
   generateAndDownloadExcelReport, 
+  buildUnusedStockItems,
+  filterRecordsByDate,
   ExportReportType, 
-  ExportMaterialFilter, 
   DateFilterRange 
 } from '../utils/excelExporter';
-import { todayLocalISO, formatMeters } from '../utils/formatters';
+import { todayLocalISO } from '../utils/formatters';
 
 interface ExcelExportModalProps {
   isOpen: boolean;
@@ -31,7 +28,22 @@ interface ExcelExportModalProps {
   puRecords?: PuSandwichCutRecord[];
 }
 
-type PresetPeriod = 'today' | 'yesterday' | 'last7days' | 'thisMonth' | 'lastMonth' | 'all' | 'custom';
+type PresetPeriod = 'today' | 'yesterday' | 'last7days' | 'thisMonth' | 'lastMonth' | 'pickMonth' | 'all' | 'custom';
+
+const THAI_MONTH_OPTIONS = [
+  { value: '01', label: 'มกราคม' },
+  { value: '02', label: 'กุมภาพันธ์' },
+  { value: '03', label: 'มีนาคม' },
+  { value: '04', label: 'เมษายน' },
+  { value: '05', label: 'พฤษภาคม' },
+  { value: '06', label: 'มิถุนายน' },
+  { value: '07', label: 'กรกฎาคม' },
+  { value: '08', label: 'สิงหาคม' },
+  { value: '09', label: 'กันยายน' },
+  { value: '10', label: 'ตุลาคม' },
+  { value: '11', label: 'พฤศจิกายน' },
+  { value: '12', label: 'ธันวาคม' },
+];
 
 export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
   isOpen,
@@ -41,11 +53,13 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
   puRecords = [],
 }) => {
   const today = todayLocalISO();
+  const nowInitial = new Date();
 
   // Selected report type
-  const [reportType, setReportType] = useState<ExportReportType>('accounting');
-  const [materialFilter, setMaterialFilter] = useState<ExportMaterialFilter>('all');
+  const [reportType, setReportType] = useState<ExportReportType>('monthly_production');
   const [presetPeriod, setPresetPeriod] = useState<PresetPeriod>('thisMonth');
+  const [pickedYear, setPickedYear] = useState<number>(nowInitial.getFullYear());
+  const [pickedMonth, setPickedMonth] = useState<string>(String(nowInitial.getMonth() + 1).padStart(2, '0'));
 
   // Custom date range state
   const [customStartDate, setCustomStartDate] = useState(() => {
@@ -59,6 +73,20 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
 
   const [isExporting, setIsExporting] = useState(false);
   const [exportedFilename, setExportedFilename] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const availableYears = useMemo(() => {
+    const curr = new Date().getFullYear();
+    const ys = new Set<number>([curr, curr - 1, curr + 1]);
+    records.forEach((r) => {
+      const d = r.usageDate || r.recordedDate;
+      if (d && d.length >= 4) {
+        const y = parseInt(d.slice(0, 4), 10);
+        if (!Number.isNaN(y) && y > 2000) ys.add(y);
+      }
+    });
+    return Array.from(ys).sort((a, b) => b - a);
+  }, [records]);
 
   // Compute calculated date range based on preset
   const computedDateRange = useMemo<DateFilterRange>(() => {
@@ -91,28 +119,32 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
       const endStr = `${lastDayOfPrev.getFullYear()}-${pad(lastDayOfPrev.getMonth() + 1)}-${pad(lastDayOfPrev.getDate())}`;
       return { startDate: startStr, endDate: endStr, label: 'เดือนที่แล้ว' };
     }
+    if (presetPeriod === 'pickMonth') {
+      const monthIdx = Math.max(0, parseInt(pickedMonth, 10) - 1);
+      const lastDay = new Date(pickedYear, monthIdx + 1, 0);
+      const startStr = `${pickedYear}-${pickedMonth}-01`;
+      const endStr = `${lastDay.getFullYear()}-${pad(lastDay.getMonth() + 1)}-${pad(lastDay.getDate())}`;
+      const monthLabel = THAI_MONTH_OPTIONS.find((m) => m.value === pickedMonth)?.label || pickedMonth;
+      return { startDate: startStr, endDate: endStr, label: `เดือน ${monthLabel} ${pickedYear + 543}` };
+    }
     if (presetPeriod === 'all') {
       return { startDate: '', endDate: '', label: 'ทั้งหมด' };
     }
     return { startDate: customStartDate, endDate: customEndDate, label: 'กำหนดเอง' };
-  }, [presetPeriod, today, customStartDate, customEndDate]);
+  }, [presetPeriod, today, customStartDate, customEndDate, pickedYear, pickedMonth]);
 
   // Preview counts based on current filters
   const previewData = useMemo(() => {
-    const filterFn = (item: { usageDate?: string; productionDate?: string; date?: string; recordedDate?: string }) => {
-      const d = item.usageDate || item.productionDate || item.date || item.recordedDate;
-      if (!d) return true;
-      const str = d.slice(0, 10);
-      if (computedDateRange.startDate && str < computedDateRange.startDate) return false;
-      if (computedDateRange.endDate && str > computedDateRange.endDate) return false;
-      return true;
-    };
+    const filteredFoil = filterRecordsByDate(records, computedDateRange.startDate, computedDateRange.endDate);
+    const filteredPu = filterRecordsByDate(puRecords, computedDateRange.startDate, computedDateRange.endDate);
+    const foilCount = filteredFoil.length;
+    const puCount = filteredPu.length;
+    const unusedStockCount = buildUnusedStockItems(rolls, filteredFoil, {
+      endDate: computedDateRange.endDate,
+      allRecords: records,
+    }).length;
 
-    const foilCount = records.filter(filterFn).length;
-    const puCount = puRecords.filter(filterFn).length;
-    const activeRollsCount = rolls.filter(r => r.status === 'active' && !r.isZeroedOut && Number(r.remainingMeters) > 0).length;
-
-    return { foilCount, puCount, activeRollsCount };
+    return { foilCount, puCount, unusedStockCount };
   }, [records, puRecords, rolls, computedDateRange]);
 
   if (!isOpen) return null;
@@ -121,10 +153,11 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
     try {
       setIsExporting(true);
       setExportedFilename(null);
+      setExportError(null);
 
       const filename = await generateAndDownloadExcelReport({
         reportType,
-        materialFilter,
+        materialFilter: reportType === 'monthly_production' ? 'foil' : 'all',
         dateRange: computedDateRange,
         rolls,
         records,
@@ -134,7 +167,7 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
       setExportedFilename(filename);
     } catch (err) {
       console.error('Export Excel failed:', err);
-      alert('เกิดข้อผิดพลาดในการสร้างไฟล์ Excel กรุณาลองใหม่อีกครั้ง');
+      setExportError('เกิดข้อผิดพลาดในการสร้างไฟล์ Excel กรุณาลองใหม่อีกครั้ง');
     } finally {
       setIsExporting(false);
     }
@@ -166,7 +199,7 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
                 ส่งออกรายงาน Excel สำเร็จรูป
               </h2>
               <p className="text-[11px] sm:text-xs text-emerald-200/90 mt-0.5 truncate">
-                ออกแบบเฉพาะสำหรับฝ่ายบัญชี ฝ่ายจัดซื้อ และสรุปภาพรวมการผลิต
+                รายงานการผลิตประจำเดือน สต็อกไม่มีการเบิกใช้ และฉบับสมบูรณ์
               </p>
             </div>
           </div>
@@ -188,40 +221,66 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
             <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
               1. เลือกประเภทรายงานที่ต้องการ
             </label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              
-              {/* รายงานฝ่ายบัญชี */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+
+              {/* การผลิตประจำเดือน (ฟอยล์) */}
               <button
                 type="button"
-                onClick={() => setReportType('accounting')}
+                onClick={() => setReportType('monthly_production')}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
-                  reportType === 'accounting'
-                    ? 'border-emerald-600 bg-emerald-50/70 text-emerald-950 ring-2 ring-emerald-600/20 shadow-xs'
+                  reportType === 'monthly_production'
+                    ? 'border-amber-600 bg-amber-50/80 text-amber-950 ring-2 ring-amber-600/20 shadow-xs'
+                    : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50 text-slate-700'
+                }`}
+              >
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="p-1.5 rounded-lg bg-amber-100 text-amber-800">
+                      <Layers className="w-4 h-4" />
+                    </span>
+                    {reportType === 'monthly_production' && (
+                      <CheckCircle2 className="w-4 h-4 text-amber-600" />
+                    )}
+                  </div>
+                  <div className="font-bold text-xs sm:text-sm">การผลิตประจำเดือน (ฟอยล์)</div>
+                  <div className="text-[11px] text-slate-500 mt-1 leading-snug">
+                    เรียงหน้ากว้างน้อย&rarr;มาก &bull; ท้อง (ขาว, ดำ, ไม้อ่อน, ไม้เข้ม, เทา, กลีบบัว) แสดงรายลูก SO / ไม่มี SO และวันที่เบิกใช้
+                  </div>
+                </div>
+              </button>
+
+              {/* รายงานการผลิต PU Sandwich */}
+              <button
+                type="button"
+                onClick={() => setReportType('pu_sandwich')}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
+                  reportType === 'pu_sandwich'
+                    ? 'border-emerald-600 bg-emerald-50/80 text-emerald-950 ring-2 ring-emerald-600/20 shadow-xs'
                     : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50 text-slate-700'
                 }`}
               >
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <span className="p-1.5 rounded-lg bg-emerald-100 text-emerald-800">
-                      <Calculator className="w-4 h-4" />
+                      <Factory className="w-4 h-4" />
                     </span>
-                    {reportType === 'accounting' && (
+                    {reportType === 'pu_sandwich' && (
                       <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                     )}
                   </div>
-                  <div className="font-bold text-xs sm:text-sm">สำหรับฝ่ายบัญชี</div>
+                  <div className="font-bold text-xs sm:text-sm">รายงานการผลิต PU Sandwich</div>
                   <div className="text-[11px] text-slate-500 mt-1 leading-snug">
-                    สรุปเบิกใช้แยก SO, คำนวณเมตรใช้, เมตรเสีย NG, อัตรา NG% และสูตร SUM
+                    สรุปงาน PU Sandwich เรียงตามสีคอล์ย ความหนา เบอร์คอล์ย เลขที่ SO ความยาว น้ำหนักเหล็ก และ NG
                   </div>
                 </div>
               </button>
 
-              {/* รายงานฝ่ายจัดซื้อ */}
+              {/* สต็อกไม่มีการเบิกใช้ */}
               <button
                 type="button"
-                onClick={() => setReportType('purchasing')}
+                onClick={() => setReportType('unused_stock')}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
-                  reportType === 'purchasing'
+                  reportType === 'unused_stock'
                     ? 'border-blue-600 bg-blue-50/70 text-blue-950 ring-2 ring-blue-600/20 shadow-xs'
                     : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50 text-slate-700'
                 }`}
@@ -229,41 +288,41 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <span className="p-1.5 rounded-lg bg-blue-100 text-blue-800">
-                      <ShoppingBag className="w-4 h-4" />
+                      <Package className="w-4 h-4" />
                     </span>
-                    {reportType === 'purchasing' && (
+                    {reportType === 'unused_stock' && (
                       <CheckCircle2 className="w-4 h-4 text-blue-600" />
                     )}
                   </div>
-                  <div className="font-bold text-xs sm:text-sm">สำหรับฝ่ายจัดซื้อ</div>
+                  <div className="font-bold text-xs sm:text-sm">สต็อกไม่มีการเบิกใช้</div>
                   <div className="text-[11px] text-slate-500 mt-1 leading-snug">
-                    สต๊อกคงเหลือปัจจุบัน, จุดแจ้งเตือนสั่งซื้อ, สรุปตามหน้ากว้างและลาย
+                    ม้วนฟอยล์คงเหลือที่ไม่มีการเบิกใช้ในช่วงที่เลือก เรียงหน้ากว้างน้อย&rarr;มาก และลายท้องมาตรฐาน
                   </div>
                 </div>
               </button>
 
-              {/* รายงานครบวงจร ทุกชีท */}
+              {/* ฉบับสมบูรณ์ (สต็อกไม่มีการเบิกใช้ + การผลิตประจำเดือน) */}
               <button
                 type="button"
                 onClick={() => setReportType('all_master')}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
                   reportType === 'all_master'
-                    ? 'border-amber-600 bg-amber-50/70 text-amber-950 ring-2 ring-amber-600/20 shadow-xs'
+                    ? 'border-slate-800 bg-slate-100/80 text-slate-950 ring-2 ring-slate-800/15 shadow-xs'
                     : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50 text-slate-700'
                 }`}
               >
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
-                    <span className="p-1.5 rounded-lg bg-amber-100 text-amber-800">
+                    <span className="p-1.5 rounded-lg bg-slate-200 text-slate-800">
                       <Sparkles className="w-4 h-4" />
                     </span>
                     {reportType === 'all_master' && (
-                      <CheckCircle2 className="w-4 h-4 text-amber-600" />
+                      <CheckCircle2 className="w-4 h-4 text-slate-900" />
                     )}
                   </div>
                   <div className="font-bold text-xs sm:text-sm">ฉบับสมบูรณ์ (Master)</div>
                   <div className="text-[11px] text-slate-500 mt-1 leading-snug">
-                    รวมทุกชีท: สรุปภาพรวม + บัญชีฟอยล์/แซนวิช + จัดซื้อสต๊อกคงคลัง
+                    รวมชีทสต็อกไม่มีการเบิกใช้ + การผลิตประจำเดือน (ฟอยล์ และ PU Sandwich) ในไฟล์เดียว
                   </div>
                 </div>
               </button>
@@ -282,6 +341,7 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
                 { key: 'last7days', label: '7 วันล่าสุด' },
                 { key: 'thisMonth', label: 'เดือนนี้' },
                 { key: 'lastMonth', label: 'เดือนที่แล้ว' },
+                { key: 'pickMonth', label: 'เลือกเดือน/ปี...' },
                 { key: 'all', label: 'ทั้งหมด' },
                 { key: 'custom', label: 'กำหนดเอง...' },
               ].map(preset => (
@@ -299,6 +359,40 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
                 </button>
               ))}
             </div>
+
+            {/* Pick Month / Year Selector */}
+            {presetPeriod === 'pickMonth' && (
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block text-slate-600 font-semibold mb-1">เลือกเดือน</label>
+                  <select
+                    value={pickedMonth}
+                    onChange={(e) => setPickedMonth(e.target.value)}
+                    className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-800 font-semibold"
+                  >
+                    {THAI_MONTH_OPTIONS.map((m) => (
+                      <option key={m.value} value={m.value}>
+                        {m.label} ({m.value})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-600 font-semibold mb-1">เลือกปี พ.ศ.</label>
+                  <select
+                    value={pickedYear}
+                    onChange={(e) => setPickedYear(Number(e.target.value))}
+                    className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-800 font-semibold"
+                  >
+                    {availableYears.map((yr) => (
+                      <option key={yr} value={yr}>
+                        พ.ศ. {yr + 543} ({yr})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
 
             {/* Custom Date Range Picker */}
             {presetPeriod === 'custom' && (
@@ -325,51 +419,7 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
             )}
           </div>
 
-          {/* Section 3: ตัวกรองประเภทวัตถุดิบ (เฉพาะกรณีรายงานบัญชีหรือฉบับสมบูรณ์) */}
-          {reportType !== 'purchasing' && (
-            <div>
-              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
-                3. ตัวกรองวัตถุดิบ
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setMaterialFilter('all')}
-                  className={`py-2 px-3 rounded-lg border text-xs font-semibold text-center transition-all cursor-pointer ${
-                    materialFilter === 'all'
-                      ? 'border-emerald-600 bg-emerald-50 text-emerald-900 font-bold'
-                      : 'border-slate-200 hover:bg-slate-50 text-slate-600'
-                  }`}
-                >
-                  ทั้งหมด (ฟอยล์ + แซนวิช)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMaterialFilter('foil')}
-                  className={`py-2 px-3 rounded-lg border text-xs font-semibold text-center transition-all cursor-pointer ${
-                    materialFilter === 'foil'
-                      ? 'border-amber-600 bg-amber-50 text-amber-900 font-bold'
-                      : 'border-slate-200 hover:bg-slate-50 text-slate-600'
-                  }`}
-                >
-                  เฉพาะม้วนฟอยล์
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMaterialFilter('sandwich')}
-                  className={`py-2 px-3 rounded-lg border text-xs font-semibold text-center transition-all cursor-pointer ${
-                    materialFilter === 'sandwich'
-                      ? 'border-teal-600 bg-teal-50 text-teal-900 font-bold'
-                      : 'border-slate-200 hover:bg-slate-50 text-slate-600'
-                  }`}
-                >
-                  เฉพาะงาน PU Sandwich
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Section 4: สรุปพรีวิวข้อมูลที่จะส่งออก */}
+          {/* สรุปพรีวิวข้อมูลที่จะส่งออก */}
           <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 text-xs">
             <div className="font-bold text-slate-800 mb-1 flex items-center justify-between">
               <span>ข้อมูลที่จะถูกส่งออก:</span>
@@ -381,25 +431,38 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
               <div className="bg-white p-2 rounded-lg border border-slate-200 text-center">
                 <div className="text-[11px] text-slate-500">ประวัติเบิกฟอยล์</div>
                 <div className="text-sm font-bold text-slate-900 font-mono mt-0.5">
-                  {materialFilter !== 'sandwich' ? `${previewData.foilCount} รายการ` : '-'}
+                  {reportType === 'monthly_production' || reportType === 'all_master'
+                    ? `${previewData.foilCount} รายการ`
+                    : '-'}
                 </div>
               </div>
               <div className="bg-white p-2 rounded-lg border border-slate-200 text-center">
-                <div className="text-[11px] text-slate-500">ประวัติแซนวิช</div>
-                <div className="text-sm font-bold text-slate-900 font-mono mt-0.5">
-                  {materialFilter !== 'foil' ? `${previewData.puCount} รายการ` : '-'}
+                <div className="text-[11px] text-slate-500">ประวัติ PU Sandwich</div>
+                <div className="text-sm font-bold text-emerald-700 font-mono mt-0.5">
+                  {reportType === 'pu_sandwich' || reportType === 'all_master'
+                    ? `${previewData.puCount} รายการ`
+                    : '-'}
                 </div>
               </div>
               <div className="bg-white p-2 rounded-lg border border-slate-200 text-center">
-                <div className="text-[11px] text-slate-500">ม้วนฟอยล์ในสต๊อก</div>
+                <div className="text-[11px] text-slate-500">สต็อกไม่มีการเบิกใช้</div>
                 <div className="text-sm font-bold text-blue-700 font-mono mt-0.5">
-                  {rolls.length} ม้วน
+                  {reportType === 'unused_stock' || reportType === 'all_master'
+                    ? `${previewData.unusedStockCount} ลูก`
+                    : '-'}
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Download Success Notice */}
+          {/* Download Success / Error Notice */}
+          {exportError && (
+            <div className="p-3 bg-rose-50 border border-rose-300 rounded-xl flex items-center gap-2.5 text-xs text-rose-900 animate-in fade-in">
+              <X className="w-4 h-4 text-rose-600 shrink-0" />
+              <span className="font-semibold">{exportError}</span>
+            </div>
+          )}
+
           {exportedFilename && (
             <div className="p-3 bg-emerald-50 border border-emerald-300 rounded-xl flex items-center gap-2.5 text-xs text-emerald-900 animate-in fade-in">
               <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />

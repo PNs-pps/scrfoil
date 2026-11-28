@@ -412,6 +412,10 @@ export function onSnapshot(
 
 // --- reads ------------------------------------------------------------------
 
+export async function getDoc(ref: SandboxDocumentReference): Promise<MockDocumentSnapshot> {
+  return makeDocSnapshot(ref.path);
+}
+
 export async function getDocFromServer(ref: SandboxDocumentReference): Promise<MockDocumentSnapshot> {
   return makeDocSnapshot(ref.path);
 }

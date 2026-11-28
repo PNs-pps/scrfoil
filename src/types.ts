@@ -268,3 +268,70 @@ export interface SOAuditLogItem {
   verifiedAt?: string;         // วันเวลาที่ตรวจรับรอง
 }
 
+/**
+ * ระดับสิทธิ์ผู้ใช้งาน 3 ระดับ:
+ * - admin: ดู Change Log ทั้งระบบ + จัดการสิทธิ์ทีมงาน + จัดการข้อมูลทั้งหมด
+ * - staff: บันทึก/แก้ไขสต๊อกและใบงาน + ดู Change Log เฉพาะงานสต๊อก/SO
+ * - visitor: อ่านดูข้อมูลสต๊อกทั่วไปอย่างเดียว (ไม่สามารถดู Change Log หรือแก้ไขข้อมูล)
+ */
+export type StaffRole = 'admin' | 'staff' | 'visitor';
+
+export interface StaffRoleProfile {
+  id: string;                  // รหัสเอกสารปลอดภัยที่แปลงจากอีเมล (^[a-zA-Z0-9_\-]+$)
+  email: string;               // อีเมลตัวพิมพ์เล็ก (canonical)
+  displayName?: string;        // ชื่อพนักงานที่แสดงผล
+  role: StaffRole;             // ระดับสิทธิ์: admin | staff | visitor
+  isActive: boolean;           // เปิดใช้งานสิทธิ์หรือไม่
+  updatedAt: string;           // วันเวลาที่แก้ไขล่าสุด ISO 8601
+  updatedBy: string;           // อีเมลผู้ที่กำหนด/แก้ไขสิทธิ์
+}
+
+export type ChangeLogAction =
+  | 'CREATE'
+  | 'UPDATE'
+  | 'ADJUST'
+  | 'REALLOCATE'
+  | 'VERIFY'
+  | 'CANCEL'
+  | 'DELETE'
+  | 'ROLE_CHANGE';
+
+export type ChangeLogModule =
+  | 'foil_roll'
+  | 'foil_cut'
+  | 'sandwich_cut'
+  | 'cycle_count'
+  | 'integrity_fix'
+  | 'staff_access';
+
+export type ChangeLogVisibilityScope = 'staff_visible' | 'admin_only';
+
+export type ChangeDiffKind = 'add' | 'update' | 'remove';
+
+export interface ChangeLogFieldDiff {
+  field: string;               // ชื่อฟิลด์ เช่น remainingMeters, soNumber, totalMeters
+  label: string;               // ป้ายภาษาไทย เช่น ยอดคงเหลือ, รหัส SO, ความยาวเต็มม้วน
+  changeKind: ChangeDiffKind;  // ประเภทการเปลี่ยน: เพิ่มค่าใหม่ | แก้ไขจุด | นำออก
+  oldValue: string | number | boolean | null;
+  newValue: string | number | boolean | null;
+  delta?: number | null;       // ผลต่างเชิงตัวเลข (+/-)
+  unit?: string | null;        // หน่วย เช่น ม., กก., มม.
+}
+
+export interface ChangeLogEntry {
+  id: string;
+  timestamp: string;           // วันเวลา ISO 8601
+  dateKey: string;             // YYYY-MM-DD ตามเวลาท้องถิ่น
+  action: ChangeLogAction;
+  module: ChangeLogModule;
+  visibilityScope: ChangeLogVisibilityScope;
+  targetId: string;
+  targetLabel: string;         // เช่น "830 มม. · ไม้เข้ม · ล็อต VIP36 #02" หรือ "SO 6911380"
+  actorEmail: string;
+  actorName: string;
+  actorRole: StaffRole;
+  changes: ChangeLogFieldDiff[];
+  summary: string;
+  reason?: string;
+}
+

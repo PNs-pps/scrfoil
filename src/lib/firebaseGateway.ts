@@ -30,6 +30,7 @@ export const initializeFirestore = firestoreApi.initializeFirestore;
 export const persistentLocalCache = firestoreApi.persistentLocalCache;
 export const persistentMultipleTabManager = firestoreApi.persistentMultipleTabManager;
 export const doc = firestoreApi.doc;
+export const getDoc = firestoreApi.getDoc;
 export const getDocFromServer = firestoreApi.getDocFromServer;
 export const collection = firestoreApi.collection;
 export const onSnapshot = firestoreApi.onSnapshot;

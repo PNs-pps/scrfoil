@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { FoilRoll, StockCutRecord, FoilWidth, WIDTH_SPECIFICATIONS } from '../types';
+import { FoilRoll, StockCutRecord, FoilWidth, WIDTH_SPECIFICATIONS, StaffRoleProfile } from '../types';
 import {
   getCurrentThaiYearBE2Digits,
   getCurrentMonth2Digits,
@@ -11,7 +11,7 @@ import { getRecentOperators, saveRecentOperator } from '../utils/storage';
 import { formatMeters, round2, todayLocalISO } from '../utils/formatters';
 import { playSuccessFeedback, playErrorFeedback } from '../utils/feedback';
 import { fetchFoilRollFromServer } from '../lib/firebase';
-import { isStaffEmail, getStaffEmails } from '../utils/auth';
+import { isStaffEmail } from '../utils/auth';
 import { 
   X, 
   Scissors, 
@@ -65,6 +65,7 @@ interface CutStockModalProps {
   preselectedRollId?: string | null;
   initialCutMode?: 'so' | 'non_so';
   currentUserEmail?: string | null;
+  staffRoles?: StaffRoleProfile[];
   onConfirmCut?: (record: Omit<StockCutRecord, 'id' | 'createdAt'>) => Promise<void> | void;
   onConfirmCutBatch: (records: Omit<StockCutRecord, 'id' | 'createdAt'>[]) => Promise<void> | void;
   /** อัปเดตม้วนใน state หลักหลังดึงยอดจาก server ก่อนยืนยันตัด */
@@ -89,12 +90,13 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
   preselectedRollId,
   initialCutMode = 'so',
   currentUserEmail,
+  staffRoles = [],
   onConfirmCut,
   onConfirmCutBatch,
   onRollRefreshed,
   onOpenOfflineQueue,
 }) => {
-  const isStaff = isStaffEmail(currentUserEmail);
+  const isStaff = isStaffEmail(currentUserEmail, staffRoles);
   const today = todayLocalISO();
   const defaultSoPrefix = `so${getCurrentThaiYearBE2Digits()}${getCurrentMonth2Digits()}`;
 
@@ -628,7 +630,7 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
       setCutResult({
         ok: false,
         title: 'ไม่มีสิทธิ์ตัดใบงาน',
-        message: `บัญชี ${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'} ไม่มีสิทธิ์ตัดสต๊อกหรือบันทึกข้อมูลขึ้น Cloud (เฉพาะอีเมลเจ้าหน้าที่: ${getStaffEmails().join(', ')})`,
+        message: `บัญชี ${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'} ไม่มีสิทธิ์ตัดสต๊อกหรือบันทึกข้อมูลขึ้น Cloud (กรุณาติดต่อ Admin เพื่อเพิ่มสิทธิ์ Staff)`,
       });
       return;
     }
@@ -779,7 +781,7 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
     setError(null);
 
     if (!isStaff) {
-      setError(`บัญชีปัจจุบัน (${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'}) ไม่มีสิทธิ์ตัดสต๊อกหรือคีย์ข้อมูล — เฉพาะอีเมลเจ้าหน้าที่ (${getStaffEmails().join(', ')})`);
+      setError(`บัญชีปัจจุบัน (${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'}) ไม่มีสิทธิ์ตัดสต๊อกหรือคีย์ข้อมูล — กรุณาติดต่อ Admin เพื่อเปิดสิทธิ์ Staff`);
       return;
     }
 
@@ -1013,7 +1015,7 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
                   ไม่มีสิทธิ์ตัดใบงาน / คีย์ข้อมูล (เฉพาะบัญชีที่ได้รับอนุญาต)
                 </div>
                 <p className="text-rose-800 leading-relaxed">
-                  บัญชีที่เข้าสู่ระบบปัจจุบัน ({currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'}) ไม่มีสิทธิ์บันทึกข้อมูลตัดสต๊อกขึ้น Cloud ระบบเปิดสิทธิ์ให้เฉพาะอีเมลเจ้าหน้าที่ที่ได้รับอนุญาต ({getStaffEmails().join(', ')})
+                  บัญชีที่เข้าสู่ระบบปัจจุบัน ({currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'}) ไม่มีสิทธิ์บันทึกข้อมูลตัดสต๊อกขึ้น Cloud ระบบเปิดสิทธิ์ให้เฉพาะบัญชี Admin / Staff ที่ได้รับอนุญาตในตั้งค่า
                 </p>
               </div>
             </div>

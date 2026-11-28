@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { confirmAction } from '../utils/confirmAction';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { todayLocalISO } from '../utils/formatters';
-import { PuSandwichCutRecord, SteelOriginType } from '../types';
+import { PuSandwichCutRecord, SteelOriginType, StaffRoleProfile } from '../types';
 import {
   getCurrentThaiYearBE2Digits,
   getCurrentMonth2Digits,
@@ -10,7 +10,7 @@ import {
   isValidStrictSONumber,
 } from '../utils/soFormatter';
 import { getRecentOperators, saveRecentOperator, exportPuSandwichRecordsToCSV } from '../utils/storage';
-import { isStaffEmail, getStaffEmails } from '../utils/auth';
+import { isStaffEmail } from '../utils/auth';
 import { normalizeSubColor } from '../utils/thaiColorCategorizer';
 import { 
   X, 
@@ -55,6 +55,7 @@ interface PuSandwichModalProps {
   initialMode?: 'create' | 'history';
   editingRecord?: PuSandwichCutRecord | null;
   currentUserEmail?: string | null;
+  staffRoles?: StaffRoleProfile[];
 }
 
 const COMMON_COIL_COLORS = ['สีขาว', 'สีดำ', 'สีน้ำตาล', 'สีเขียว', 'สีฟ้า', 'สีเทา', 'อลูซิงค์ (ซิงค์)'];
@@ -85,8 +86,9 @@ export const PuSandwichModal: React.FC<PuSandwichModalProps> = ({
   initialMode = 'create',
   editingRecord = null,
   currentUserEmail,
+  staffRoles = [],
 }) => {
-  const isStaff = isStaffEmail(currentUserEmail);
+  const isStaff = isStaffEmail(currentUserEmail, staffRoles);
   const [activeTab, setActiveTab] = useState<'create' | 'history'>(initialMode);
   const panelRef = useModalA11y(isOpen, onClose, 'บันทึกการตัดสต๊อกแซนวิช');
   const recentOperators = getRecentOperators();
@@ -707,7 +709,7 @@ export const PuSandwichModal: React.FC<PuSandwichModalProps> = ({
   const executeSandwichSave = async () => {
     if (!isStaff) {
       setShowConfirmSummary(false);
-      setError(`บัญชีปัจจุบัน (${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'}) ไม่มีสิทธิ์บันทึกตัดแซนวิช — เฉพาะอีเมลเจ้าหน้าที่ (${getStaffEmails().join(', ')})`);
+      setError(`บัญชีปัจจุบัน (${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'}) ไม่มีสิทธิ์บันทึกตัดแซนวิช — กรุณาติดต่อ Admin เพื่อเปิดสิทธิ์ Staff`);
       return;
     }
 
@@ -942,7 +944,7 @@ export const PuSandwichModal: React.FC<PuSandwichModalProps> = ({
                       ไม่มีสิทธิ์บันทึกตัดแซนวิช / คีย์ข้อมูล (เฉพาะบัญชีที่ได้รับอนุญาต)
                     </div>
                     <p className="text-rose-800 leading-relaxed">
-                      บัญชีที่เข้าสู่ระบบปัจจุบัน ({currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'}) ไม่มีสิทธิ์บันทึกข้อมูลขึ้น Cloud ระบบเปิดสิทธิ์ให้เฉพาะอีเมลเจ้าหน้าที่ที่ได้รับอนุญาต ({getStaffEmails().join(', ')})
+                      บัญชีที่เข้าสู่ระบบปัจจุบัน ({currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'}) ไม่มีสิทธิ์บันทึกข้อมูลขึ้น Cloud ระบบเปิดสิทธิ์ให้เฉพาะบัญชี Admin / Staff ที่ได้รับอนุญาตในตั้งค่า
                     </p>
                   </div>
                 </div>

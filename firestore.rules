@@ -3,61 +3,161 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ===== จำกัดสิทธิ์เฉพาะพนักงาน (อีเมลที่อนุญาต) =====
-    // อ่าน: ผู้ที่ล็อกอินแล้วทุกคน | เขียน/แก้ไข/ลบ: เฉพาะอีเมลใน allowlist ด้านล่าง
     // หมายเหตุ: ไม่บังคับ email_verified เพราะบัญชี Google ที่ล็อกอินผ่านแอปถูกยืนยันอยู่แล้ว
     // และการเช็ค claim นี้เคยทำให้บาง token เข้าไม่ได้
-    function isStaff() {
-      return request.auth != null &&
-        request.auth.token.email != null &&
-        request.auth.token.email.lower() in [
-          'ikuyisad@ikwai.com'
-        ];
-    }
-
-    // ทุกบัญชีที่เข้าสู่ระบบสามารถอ่านดูข้อมูล สต๊อก และประวัติได้ (Read-only)
     function isSignedIn() {
       return request.auth != null;
     }
 
+    function callerEmail() {
+      return request.auth != null && request.auth.token.email != null
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function emailToRoleId(email) {
+      return email.lower().replace('@', '_at_').replace('[^a-z0-9_\\-]', '_');
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email != null &&
+        callerEmail() in [
+          'ikuyisad@ikwai.com',
+          'sorryco@gmail.com'
+        ];
+    }
+
+    function callerRolePath() {
+      return /databases/$(database)/documents/staff_roles/$(emailToRoleId(callerEmail()));
+    }
+
+    function hasActiveRoleDoc() {
+      return isSignedIn() &&
+        request.auth.token.email != null &&
+        exists(callerRolePath()) &&
+        get(callerRolePath()).data.isActive == true &&
+        get(callerRolePath()).data.email == callerEmail();
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() ||
+        (hasActiveRoleDoc() && get(callerRolePath()).data.role == 'admin');
+    }
+
+    function isStaff() {
+      return isAdmin() ||
+        (hasActiveRoleDoc() && get(callerRolePath()).data.role in ['admin', 'staff']);
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isValidFoilRoll(data) {
+    function isValidStaffRole(data, roleId) {
       return data is map &&
-        data.id is string && data.id.size() <= 128 &&
-        data.lotNumber is string && data.lotNumber.size() <= 100 &&
-        data.rollNumber is string && data.rollNumber.size() <= 100 &&
-        data.width is number && data.width > 0 &&
-        data.pattern is string && data.pattern.size() <= 100 &&
-        data.totalMeters is number && data.totalMeters >= 0 &&
-        data.remainingMeters is number && data.remainingMeters >= 0 &&
-        data.status in ['active', 'depleted', 'out_of_stock'];
+        data.keys().hasAll(['id', 'email', 'role', 'isActive', 'updatedAt', 'updatedBy']) &&
+        data.keys().hasOnly(['id', 'email', 'displayName', 'role', 'isActive', 'updatedAt', 'updatedBy']) &&
+        data.id is string && data.id == roleId && isValidId(data.id) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.id == emailToRoleId(data.email) &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
+        data.role in ['admin', 'staff', 'visitor'] &&
+        data.isActive is bool &&
+        data.updatedAt is string && data.updatedAt.size() <= 64 &&
+        data.updatedBy is string && data.updatedBy.size() <= 160;
     }
 
-    function isValidStockCutRecord(data) {
+    function isValidChangeLog(data, logId) {
       return data is map &&
-        data.id is string && data.id.size() <= 128 &&
-        data.foilId is string && data.foilId.size() <= 128 &&
-        data.soNumber is string && data.soNumber.size() <= 150 &&
-        data.usedMeters is number && data.usedMeters >= 0 &&
-        data.totalDeducted is number && data.totalDeducted >= 0 &&
-        data.remainingAfter is number && data.remainingAfter >= 0 &&
-        data.recordedBy is string && data.recordedBy.size() <= 150;
+        data.keys().hasAll([
+          'id', 'timestamp', 'dateKey', 'action', 'module', 'visibilityScope',
+          'targetId', 'targetLabel', 'actorEmail', 'actorName', 'actorRole',
+          'changes', 'summary'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'timestamp', 'dateKey', 'action', 'module', 'visibilityScope',
+          'targetId', 'targetLabel', 'actorEmail', 'actorName', 'actorRole',
+          'changes', 'summary', 'reason'
+        ]) &&
+        data.id is string && data.id == logId && isValidId(data.id) &&
+        data.timestamp is string && data.timestamp.size() >= 8 && data.timestamp.size() <= 64 &&
+        data.dateKey is string && data.dateKey.size() == 10 &&
+        data.action in ['CREATE', 'UPDATE', 'ADJUST', 'REALLOCATE', 'VERIFY', 'CANCEL', 'DELETE', 'ROLE_CHANGE'] &&
+        data.module in ['foil_roll', 'foil_cut', 'sandwich_cut', 'cycle_count', 'integrity_fix', 'staff_access'] &&
+        data.visibilityScope in ['staff_visible', 'admin_only'] &&
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        data.targetLabel is string && data.targetLabel.size() >= 1 && data.targetLabel.size() <= 240 &&
+        data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 160 &&
+        data.actorEmail.lower() == callerEmail() &&
+        data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120 &&
+        data.actorRole in ['admin', 'staff', 'visitor'] &&
+        data.changes is list && data.changes.size() <= 25 &&
+        (
+          data.changes.size() == 0 ||
+          (
+            data.changes[0] is map &&
+            data.changes[0].field is string && data.changes[0].field.size() <= 64 &&
+            data.changes[0].label is string && data.changes[0].label.size() <= 80 &&
+            data.changes[0].changeKind in ['add', 'update', 'remove']
+          )
+        ) &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 600 &&
+        (!('reason' in data) || (data.reason is string && data.reason.size() <= 300));
     }
-
-    // NOTE: isValidId / isValidFoilRoll / isValidStockCutRecord ด้านบนยังไม่ได้ถูกอ้างอิง
-    // ใน match block ใด ๆ (ทุก collection ใช้ isStaff() คุมการเขียน) เก็บไว้เป็นแบบร่าง
-    // สำหรับการตรวจ field ในอนาคต
-    //
-    // ห้าม wire isValidStockCutRecord เข้ามาใช้ตรง ๆ: มันบังคับ `totalDeducted >= 0`
-    // แต่การนับสต๊อก (cycle count) เขียนค่าติดลบได้ (ของจริง > ระบบ = คืนยอดเข้าสต๊อก)
-    // ดู StockCutRecord.totalDeducted ใน src/types.ts — ฟิลด์นี้เป็น signed โดยตั้งใจ
 
     // Default deny
     match /{document=**} {
       allow read, write: if false;
+    }
+
+    // Staff RBAC Role Directory (PII isolated: Admin reads all, others read own record only)
+    match /staff_roles/{roleId} {
+      allow get: if isSignedIn() && isValidId(roleId) && (isAdmin() || roleId == emailToRoleId(callerEmail()));
+      allow list: if isSignedIn() && (isAdmin() || resource.data.email == callerEmail());
+      allow create: if isAdmin() && isValidId(roleId) && isValidStaffRole(incoming(), roleId);
+      allow update: if isAdmin() &&
+        isValidId(roleId) &&
+        isValidStaffRole(incoming(), roleId) &&
+        incoming().id == existing().id &&
+        incoming().email == existing().email &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'role', 'isActive', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if isAdmin() &&
+        isValidId(roleId) &&
+        !(existing().email in ['ikuyisad@ikwai.com', 'sorryco@gmail.com']);
+    }
+
+    // Immutable Append-Only Change Logs (Scoped visibility: Admin = all, Staff = staff_visible only, Visitor = denied)
+    match /change_logs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) &&
+        (isAdmin() || (isStaff() && existing().visibilityScope == 'staff_visible'));
+      allow list: if isSignedIn() &&
+        (isAdmin() || (isStaff() && resource.data.visibilityScope == 'staff_visible'));
+      allow create: if isStaff() &&
+        isValidId(logId) &&
+        isValidChangeLog(incoming(), logId) &&
+        (
+          (isAdmin() && incoming().actorRole in ['admin', 'staff']) ||
+          (
+            incoming().actorRole == 'staff' &&
+            incoming().visibilityScope == 'staff_visible' &&
+            incoming().action != 'DELETE' &&
+            incoming().action != 'ROLE_CHANGE' &&
+            incoming().module != 'integrity_fix' &&
+            incoming().module != 'staff_access'
+          )
+        );
+      allow update, delete: if false;
     }
 
     // Foil rolls inventory collection — อ่านได้ทุกบัญชีที่ล็อกอิน เขียนได้เฉพาะพนักงาน

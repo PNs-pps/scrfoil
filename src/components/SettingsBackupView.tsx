@@ -17,6 +17,7 @@ import {
   Save, 
   History, 
   Layers,
+  Package,
   ArrowRight,
   Info,
   FolderArchive,
@@ -54,8 +55,10 @@ import {
   exportFullBackupJSON, 
   parseAndValidateBackupJSON 
 } from '../utils/autoBackup';
-import { FoilRoll, StockCutRecord } from '../types';
+import { ChangeLogEntry, FoilRoll, StaffRole, StaffRoleProfile, StockCutRecord } from '../types';
 import { UserMode } from '../utils/auth';
+import { ChangeLogView } from './ChangeLogView';
+import { StaffPermissionManager } from './StaffPermissionManager';
 import {
   isSandboxActive,
   isSandboxUnlocked,
@@ -116,6 +119,22 @@ interface SettingsBackupViewProps {
   onOpenFullstackHub?: () => void;
   onApplyFullstackData?: (data: { rolls: FoilRoll[]; cutRecords: StockCutRecord[]; puSandwichCuts?: any[] }) => void;
   onBack?: () => void;
+  currentUserEmail?: string | null;
+  accountRole?: StaffRole;
+  changeLogs?: ChangeLogEntry[];
+  isLoadingChangeLogs?: boolean;
+  pendingChangeLogCount?: number;
+  onFlushChangeLogs?: () => Promise<void>;
+  staffRoles?: StaffRoleProfile[];
+  onSaveStaffRole?: (input: {
+    email: string;
+    displayName?: string;
+    role: StaffRole;
+    isActive: boolean;
+  }) => Promise<void>;
+  onDeleteStaffRole?: (profile: StaffRoleProfile) => Promise<void>;
+  rbacRulesNeeded?: boolean;
+  onOpenFirebaseRules?: () => void;
 }
 
 export type SettingsSubTab = 
@@ -123,6 +142,7 @@ export type SettingsSubTab =
   | 'cloud'        // คลาวด์ & ความปลอดภัย (Firebase Sync, สิทธิ์ผู้ใช้งาน, Sandbox, Cloudflare D1, Rules)
   | 'audit'        // ตรวจนับสต๊อก & ตรวจสอบ (Cycle Count & Audit, Data Integrity, SO Inspector)
   | 'display'      // การแสดงผล & อุปกรณ์ (รายงาน Excel, แอปมือถือ PWA, เซิร์ฟเวอร์ Full-Stack)
+  | 'changelog'    // ประวัติ Change Log & สิทธิ์ทีมงาน (Staff / Admin เท่านั้น)
   | 'excel'        // (เข้ากันได้ย้อนหลัง)
   | 'cycle_count'  // (เข้ากันได้ย้อนหลัง)
   | 'folders'      // (เข้ากันได้ย้อนหลัง)
@@ -160,8 +180,20 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   onOpenFullstackHub,
   onApplyFullstackData,
   onBack,
+  currentUserEmail,
+  accountRole = 'visitor',
+  changeLogs = [],
+  isLoadingChangeLogs = false,
+  pendingChangeLogCount = 0,
+  onFlushChangeLogs,
+  staffRoles = [],
+  onSaveStaffRole,
+  onDeleteStaffRole,
+  rbacRulesNeeded = false,
+  onOpenFirebaseRules,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<SettingsSubTab>('backup');
+  const canViewChangeLog = accountRole === 'admin' || accountRole === 'staff';
   
   // Backup config state
   const [backupConfig, setBackupConfig] = useState<AutoBackupConfig>(getAutoBackupConfig());
@@ -552,6 +584,28 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
               Excel · PWA
             </span>
           </button>
+
+          {canViewChangeLog && (
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('changelog')}
+              className={`btn-tactile inline-flex items-center gap-2 px-3.5 py-2 rounded-xl font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                activeSubTab === 'changelog'
+                  ? 'bg-slate-900 text-amber-400 shadow-soft-xs'
+                  : 'bg-slate-100/90 text-slate-700 hover:bg-slate-200/80 hover:text-slate-950'
+              }`}
+            >
+              <ClipboardList className="w-4 h-4 text-amber-500" />
+              <span>ประวัติ Change Log & สิทธิ์</span>
+              <span className={`text-[10px] font-mono px-1.5 py-0.2 rounded-md font-bold ${
+                activeSubTab === 'changelog'
+                  ? 'bg-amber-400/20 text-amber-300'
+                  : 'bg-slate-200 text-slate-700'
+              }`}>
+                {accountRole === 'admin' ? 'Admin' : 'Staff'}
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -649,7 +703,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                     className="w-full inline-flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-900 font-bold text-xs transition-colors cursor-pointer shadow-2xs group"
                   >
                     <FileSpreadsheet className="w-4 h-4 text-emerald-700 group-hover:scale-110 transition-transform" />
-                    <span>สร้างรายงาน Excel สำเร็จรูป (บัญชี & จัดซื้อ)</span>
+                    <span>สร้างรายงาน Excel สำเร็จรูป (การผลิต &amp; สต็อกไม่มีเบิกใช้)</span>
                   </button>
                 )}
 
@@ -800,7 +854,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
 
 
       {/* ========================================================================= */}
-      {/* TAB: EXCEL REPORTS (ระบบส่งออกรายงาน Excel ฝ่ายบัญชี / จัดซื้อ / ผลิต)      */}
+      {/* TAB: EXCEL REPORTS (ระบบส่งออกรายงาน Excel การผลิตประจำเดือน / สต็อกไม่มีการเบิกใช้ / ฉบับสมบูรณ์) */}
       {/* ========================================================================= */}
       {(activeSubTab === 'display' || activeSubTab === 'excel') && (
         <div className="space-y-6">
@@ -816,8 +870,8 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                   ศูนย์สร้างรายงาน Excel สำเร็จรูป
                 </h3>
                 <p className="text-xs sm:text-sm text-emerald-100/90 mt-1.5 leading-relaxed">
-                  สร้างและดาวน์โหลดไฟล์รายงาน Excel (.xlsx) ที่จัดรูปแบบสำเร็จรูป พร้อมสูตรคำนวณ ตารางสรุปผลรวม 
-                  และหัวเอกสารบริษัท <strong>"หลังคาเย็นสยาม ร่มเกล้า"</strong> สำหรับส่งให้ฝ่ายบัญชีและฝ่ายจัดซื้อได้ทันที
+                  สร้างและดาวน์โหลดไฟล์รายงาน Excel (.xlsx) ที่จัดรูปแบบสำเร็จรูป พร้อมสูตรคำนวณ 
+                  และหัวเอกสารบริษัท <strong>"หลังคาเย็นสยาม ร่มเกล้า"</strong> สำหรับรายงานการผลิตประจำเดือน สต็อกไม่มีการเบิกใช้ และฉบับสมบูรณ์ได้ทันที
                 </p>
               </div>
 
@@ -837,105 +891,29 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
 
           {/* 3 Report Types Cards */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-            {/* Card 1: Accounting */}
-            <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs flex flex-col justify-between space-y-4">
-              <div>
-                <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-800 flex items-center justify-center font-bold mb-3">
-                  <FileSpreadsheet className="w-5 h-5" />
-                </div>
-                <div className="inline-block px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-bold font-mono mb-1">
-                  สำหรับฝ่ายบัญชี
-                </div>
-                <h4 className="font-bold text-slate-900 text-base">
-                  รายงานการเบิกใช้วัตถุดิบ
-                </h4>
-                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                  สรุปการเบิกตัดม้วนฟอยล์และงาน PU Sandwich แยกตามเลขที่ SO, รอบผลิต, ล็อต, เมตรตัดใช้, เมตรเสีย (NG) พร้อมคำนวณอัตรา % ของเสียและผลรวมสุทธิ
-                </p>
-                <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 space-y-1">
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    <span>ชีทเบิกใช้ฟอยล์ (ตัด SO และตัดไม่ใช้ SO)</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    <span>ชีทงานแซนวิช (น้ำหนักคอยล์เหล็ก ก่อน-หลัง)</span>
-                  </div>
-                </div>
-              </div>
-
-              {onOpenExcelExport && (
-                <button
-                  type="button"
-                  onClick={onOpenExcelExport}
-                  className="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-800 hover:text-emerald-900 text-xs font-bold transition-colors cursor-pointer border border-slate-200"
-                >
-                  ส่งออกรายงานฝ่ายบัญชี &rarr;
-                </button>
-              )}
-            </div>
-
-            {/* Card 2: Purchasing */}
-            <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs flex flex-col justify-between space-y-4">
-              <div>
-                <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-800 flex items-center justify-center font-bold mb-3">
-                  <Layers className="w-5 h-5" />
-                </div>
-                <div className="inline-block px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 text-[10px] font-bold font-mono mb-1">
-                  สำหรับฝ่ายจัดซื้อ
-                </div>
-                <h4 className="font-bold text-slate-900 text-base">
-                  รายงานสต๊อกคงเหลือ & จุดสั่งซื้อ
-                </h4>
-                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                  เช็คสต๊อกคงเหลือของม้วนฟอยล์ทุกล็อตและทุกหน้ากว้าง พร้อมแจ้งเตือนม้วนที่ใกล้หมด (Reorder Point &le; 100 เมตร) เพื่อวางแผนสั่งซื้อวัตถุดิบเข้าคลังล่วงหน้า
-                </p>
-                <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 space-y-1">
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                    <span>แยกหน้ากว้าง 914, 1000, 1220 มม.</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                    <span>ไฮไลต์สีแจ้งเตือนม้วนใกล้หมดทันที</span>
-                  </div>
-                </div>
-              </div>
-
-              {onOpenExcelExport && (
-                <button
-                  type="button"
-                  onClick={onOpenExcelExport}
-                  className="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-blue-50 text-slate-800 hover:text-blue-900 text-xs font-bold transition-colors cursor-pointer border border-slate-200"
-                >
-                  ส่งออกรายงานฝ่ายจัดซื้อ &rarr;
-                </button>
-              )}
-            </div>
-
-            {/* Card 3: Executive & Production Summary */}
+            {/* Card 1: Monthly Production */}
             <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs flex flex-col justify-between space-y-4">
               <div>
                 <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center font-bold mb-3">
-                  <Zap className="w-5 h-5" />
+                  <Layers className="w-5 h-5" />
                 </div>
                 <div className="inline-block px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 text-[10px] font-bold font-mono mb-1">
-                  ภาพรวมผู้บริหาร & ผลิต
+                  การผลิตประจำเดือน
                 </div>
                 <h4 className="font-bold text-slate-900 text-base">
-                  รายงาน KPI และประสิทธิภาพการผลิต
+                  รายงานการผลิตประจำเดือน (แยกตามลูก)
                 </h4>
                 <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                  รวมสถิติการใช้งานวัตถุดิบทั้งหมด, ปริมาณการผลิตรายวัน/รายเดือน, สัดส่วนของเสีย (Scrap Rate) และตัวชี้วัดประสิทธิภาพ (Yield %) ของโรงงาน
+                  เรียงลำดับจาก <strong>หน้ากว้างน้อย &rarr; มาก</strong> และท้อง <strong>ขาว &rarr; ดำ &rarr; ไม้อ่อน &rarr; ไม้เข้ม &rarr; เทา &rarr; กลีบบัว</strong> แสดงยอดยกมา รายการ SO / ไม่มี SO และวันที่เบิกใช้
                 </p>
                 <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 space-y-1">
                   <div className="flex items-center gap-1.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    <span>การ์ด KPI Dashboard จำลองในตาราง Excel</span>
+                    <span>ผสานเซลล์หน้ากว้าง ท้อง ล็อต เบอร์ อัตโนมัติ</span>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    <span>รวมทุกชีทไว้ในไฟล์ Master เล่มเดียวได้</span>
+                    <span>ไฮไลท์สีลูกที่หมดแล้วชัดเจน</span>
                   </div>
                 </div>
               </div>
@@ -946,7 +924,83 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                   onClick={onOpenExcelExport}
                   className="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-amber-50 text-slate-800 hover:text-amber-900 text-xs font-bold transition-colors cursor-pointer border border-slate-200"
                 >
-                  ส่งออกรายงานสรุปภาพรวม &rarr;
+                  ส่งออกรายงานการผลิตประจำเดือน &rarr;
+                </button>
+              )}
+            </div>
+
+            {/* Card 2: Unused Stock */}
+            <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs flex flex-col justify-between space-y-4">
+              <div>
+                <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-800 flex items-center justify-center font-bold mb-3">
+                  <Package className="w-5 h-5" />
+                </div>
+                <div className="inline-block px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 text-[10px] font-bold font-mono mb-1">
+                  สต็อกไม่มีการเบิกใช้
+                </div>
+                <h4 className="font-bold text-slate-900 text-base">
+                  รายงานสต็อกไม่มีการเบิกใช้
+                </h4>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  คัดกรองม้วนฟอยล์คงเหลือที่ไม่มีการเบิกใช้ในช่วงเวลาที่เลือก จัดเรียงจากหน้ากว้างน้อยไปมากและลำดับลายท้องมาตรฐาน
+                </p>
+                <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 space-y-1">
+                  <div className="flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>แยกม้วนเต็มที่ยังไม่เคยเบิก vs ไม่มีเบิกในช่วงนี้</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>ไฮไลท์สีเตือนม้วนคงเหลือน้อย</span>
+                  </div>
+                </div>
+              </div>
+
+              {onOpenExcelExport && (
+                <button
+                  type="button"
+                  onClick={onOpenExcelExport}
+                  className="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-blue-50 text-slate-800 hover:text-blue-900 text-xs font-bold transition-colors cursor-pointer border border-slate-200"
+                >
+                  ส่งออกรายงานสต็อกไม่มีเบิกใช้ &rarr;
+                </button>
+              )}
+            </div>
+
+            {/* Card 3: Master Report */}
+            <div className="bg-white rounded-2xl p-5 border border-slate-200/90 shadow-xs flex flex-col justify-between space-y-4">
+              <div>
+                <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-800 flex items-center justify-center font-bold mb-3">
+                  <FileSpreadsheet className="w-5 h-5" />
+                </div>
+                <div className="inline-block px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-bold font-mono mb-1">
+                  ฉบับสมบูรณ์ (MASTER)
+                </div>
+                <h4 className="font-bold text-slate-900 text-base">
+                  รายงานฉบับสมบูรณ์ (รวม 2 รายการ)
+                </h4>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  ส่งออกทั้งชีท <strong>สต็อกไม่มีการเบิกใช้</strong> และ <strong>การผลิตประจำเดือน</strong> ไว้ในไฟล์ Excel เล่มเดียว เรียงหน้ากว้างและลายท้องตรงกันทั้งหมด
+                </p>
+                <div className="mt-3 pt-3 border-t border-slate-100 text-[11px] text-slate-500 space-y-1">
+                  <div className="flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>ชีทสต็อกไม่มีการเบิกใช้ + การผลิตประจำเดือน (ฟอยล์)</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>พร้อมชีทการผลิตประจำเดือน (แซนวิช)</span>
+                  </div>
+                </div>
+              </div>
+
+              {onOpenExcelExport && (
+                <button
+                  type="button"
+                  onClick={onOpenExcelExport}
+                  className="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-800 hover:text-emerald-900 text-xs font-bold transition-colors cursor-pointer border border-slate-200"
+                >
+                  ส่งออกรายงานฉบับสมบูรณ์ &rarr;
                 </button>
               )}
             </div>
@@ -1887,6 +1941,62 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
               <li><strong>ปุ่มตัดสต๊อกเด่นชัด:</strong> ให้ช่างและผู้ดูแลสต๊อกสามารถกดบันทึกตัดยอด SO ได้อย่างรวดเร็วหน้าเครื่องจักร</li>
             </ul>
           </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* TAB: CHANGE LOG & STAFF PERMISSIONS (Settings Only, Scoped by Role)       */}
+      {/* ========================================================================= */}
+      {activeSubTab === 'changelog' && (
+        <div className="space-y-6">
+          <ChangeLogView
+            logs={changeLogs}
+            currentRole={accountRole}
+            isLoading={isLoadingChangeLogs}
+            pendingCount={pendingChangeLogCount}
+            onFlushPending={onFlushChangeLogs}
+            rbacRulesNeeded={rbacRulesNeeded}
+            onOpenFirebaseRules={onOpenFirebaseRules}
+            showToast={showToast}
+          />
+
+          {accountRole === 'admin' && onSaveStaffRole && onDeleteStaffRole && (
+            userMode === 'editor' ? (
+              <StaffPermissionManager
+                staffRoles={staffRoles}
+                currentUserEmail={currentUserEmail}
+                currentRole={accountRole}
+                onSaveStaffRole={onSaveStaffRole}
+                onDeleteStaffRole={onDeleteStaffRole}
+                showToast={showToast}
+              />
+            ) : (
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-slate-900 text-amber-400 flex items-center justify-center shrink-0">
+                    <Lock className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-bold text-slate-900">
+                      จัดการสิทธิ์ทีมงาน (Admin / Staff / Visitor)
+                    </h4>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      กรุณาปลดล็อคโหมดคีย์ข้อมูล (Editor Mode) เพื่อเพิ่ม แก้ไข หรือเพิกถอนสิทธิ์พนักงาน
+                    </p>
+                  </div>
+                </div>
+                {onRequestUnlock && (
+                  <button
+                    type="button"
+                    onClick={onRequestUnlock}
+                    className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-300 text-xs font-bold cursor-pointer shrink-0"
+                  >
+                    ปลดล็อคโหมดแก้ไข
+                  </button>
+                )}
+              </div>
+            )
+          )}
         </div>
       )}
     </div>

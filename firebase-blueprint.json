@@ -229,6 +229,66 @@
         "summary": { "type": "string" }
       },
       "required": ["id", "timestamp", "action", "recordType", "recordId", "soNumber", "operator", "summary"]
+    },
+    "StaffRole": {
+      "title": "StaffRole",
+      "description": "3-tier RBAC staff directory mapping email to admin, staff, or visitor role",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "staff", "visitor"] },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["id", "email", "role", "isActive", "updatedAt", "updatedBy"]
+    },
+    "ChangeLog": {
+      "title": "ChangeLog",
+      "description": "Immutable append-only audit trail log capturing timestamp, actor, role, visibility scope, and field-level diffs",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "dateKey": { "type": "string", "maxLength": 16 },
+        "action": {
+          "type": "string",
+          "enum": ["CREATE", "UPDATE", "ADJUST", "REALLOCATE", "VERIFY", "CANCEL", "DELETE", "ROLE_CHANGE"]
+        },
+        "module": {
+          "type": "string",
+          "enum": ["foil_roll", "foil_cut", "sandwich_cut", "cycle_count", "integrity_fix", "staff_access"]
+        },
+        "visibilityScope": {
+          "type": "string",
+          "enum": ["staff_visible", "admin_only"]
+        },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetLabel": { "type": "string", "maxLength": 240 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "actorRole": { "type": "string", "enum": ["admin", "staff", "visitor"] },
+        "changes": { "type": "array" },
+        "summary": { "type": "string", "maxLength": 600 },
+        "reason": { "type": "string", "maxLength": 300 }
+      },
+      "required": [
+        "id",
+        "timestamp",
+        "dateKey",
+        "action",
+        "module",
+        "visibilityScope",
+        "targetId",
+        "targetLabel",
+        "actorEmail",
+        "actorName",
+        "actorRole",
+        "changes",
+        "summary"
+      ]
     }
   },
   "firestore": {
@@ -255,6 +315,18 @@
         "$ref": "#/entities/SOAuditLog"
       },
       "description": "Collection of SO audit trail logs"
+    },
+    "/staff_roles/{roleId}": {
+      "schema": {
+        "$ref": "#/entities/StaffRole"
+      },
+      "description": "Collection of staff role assignments (admin, staff, visitor)"
+    },
+    "/change_logs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/ChangeLog"
+      },
+      "description": "Immutable append-only collection of application change logs scoped by role"
     }
   }
 }

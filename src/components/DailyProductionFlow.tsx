@@ -1,43 +1,43 @@
 import React, { useState, useMemo, useRef } from 'react';
-import { todayLocalISO } from '../utils/formatters';
+import { formatMeters, todayLocalISO } from '../utils/formatters';
 import { isCountableCut } from '../utils/rollAggregates';
-import { 
-  StockCutRecord, 
+import {
+  StockCutRecord,
   FoilRoll,
-  PuSandwichCutRecord
+  PuSandwichCutRecord,
 } from '../types';
-import { 
-  getPatternStyle, 
-  WIDTH_SPECIFICATIONS 
+import {
+  getPatternStyle,
+  WIDTH_SPECIFICATIONS,
 } from '../utils/patternStyles';
-import { 
-  Workflow, 
-  Calendar, 
-  CheckCircle2, 
-  AlertTriangle, 
-  Layers, 
-  ArrowRight, 
-  TrendingUp, 
-  Copy, 
-  Check, 
-  Clock, 
-  User, 
-  ChevronRight, 
-  Sparkles,
-  Award,
-  Factory
+import {
+  Workflow,
+  Calendar,
+  CheckCircle2,
+  AlertTriangle,
+  Layers,
+  Copy,
+  Check,
+  User,
+  ChevronLeft,
+  ChevronRight,
+  Factory,
+  Package,
+  Scissors,
+  Search,
+  Plus,
+  BarChart3,
 } from 'lucide-react';
-import { 
-  BarChart, 
-  Bar, 
-  XAxis, 
-  YAxis, 
-  Tooltip, 
-  ResponsiveContainer, 
-  Legend, 
-  Cell 
+import {
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+  Legend,
 } from 'recharts';
-import { KpiSlideRow } from './KpiSlideRow';
 
 interface DailyProductionFlowProps {
   records: StockCutRecord[];
@@ -47,26 +47,31 @@ interface DailyProductionFlowProps {
   showToast?: (message: string, type?: 'success' | 'info' | 'error') => void;
 }
 
-export type DailyFlowItem = 
+export type DailyFlowItem =
   | { type: 'foil'; data: StockCutRecord; time: string; so: string }
   | { type: 'sandwich'; data: PuSandwichCutRecord; time: string; so: string };
 
 export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
   records,
-  rolls,
   puRecords = [],
+  onOpenCutModal,
   showToast,
 }) => {
   const todayStr = todayLocalISO();
   const [selectedDate, setSelectedDate] = useState<string>(todayStr);
   const [filterLine, setFilterLine] = useState<'all' | 'foil' | 'sandwich'>('all');
+  const [chartLineView, setChartLineView] = useState<'foil' | 'sandwich'>('foil');
+  const [searchQuery, setSearchQuery] = useState<string>('');
   const [copiedDaily, setCopiedDaily] = useState<boolean>(false);
   const [showCalendar, setShowCalendar] = useState(false);
   const flowContainerRef = useRef<HTMLDivElement>(null);
 
-  const safePuRecords = useMemo(() => Array.isArray(puRecords) ? puRecords : [], [puRecords]);
+  const safePuRecords = useMemo(
+    () => (Array.isArray(puRecords) ? puRecords : []),
+    [puRecords]
+  );
 
-  // Get available dates from both Foil records and Sandwich records, sorted descending
+  // Available production dates sorted descending
   const availableDates = useMemo(() => {
     const dates = new Set<string>();
     dates.add(todayStr);
@@ -81,14 +86,11 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
     return Array.from(dates).sort((a, b) => b.localeCompare(a));
   }, [records, safePuRecords, todayStr]);
 
-  // Filter foil records for selected date
-  // ไม่รวมใบปรับยอดนับสต๊อกทุกแบบ — ไม่โชว์ในกราฟ/สถิติผลิตรายวัน
+  // Filter foil records for selected date (exclude cycle counts / non-real cuts)
   const dayRecords = useMemo(() => {
     return records
       .filter((r) => {
-        // ตัดใบจอง (reserved) และใบยกเลิก (cancelled) ออก — ไม่นับเป็นผลิตรายวัน
         if (!isCountableCut(r)) return false;
-
         const d = (r.usageDate || r.recordedDate || r.createdAt || '').slice(0, 10);
         if (d !== selectedDate) return false;
 
@@ -97,14 +99,12 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
         const notes = String(r.notes || '').toLowerCase();
         const reason = String(r.nonSoReason || '').toLowerCase();
 
-        // ใบนับสต๊อก / Cycle Count — ตัดออกจากผลิตรายวันทั้งหมด
         if (id.startsWith('cc_')) return false;
         if (so.includes('นับสต๊อก') || so.toLowerCase().includes('cycle count')) return false;
         if (notes.includes('cycle count') || reason.includes('cycle count')) return false;
         if (notes.includes('นับสต๊อก') || reason.includes('นับสต๊อก')) return false;
 
         const td = Number(r.totalDeducted);
-        // คืนสต๊อก (totalDeducted ติดลบ โดยไม่มี used/ng ตัดจริง)
         if (
           Number.isFinite(td) &&
           td < 0 &&
@@ -115,69 +115,107 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
         }
         return true;
       })
-      .sort((a, b) => {
-        const timeA = a.createdAt || '';
-        const timeB = b.createdAt || '';
-        return timeA.localeCompare(timeB);
-      });
+      .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
   }, [records, selectedDate]);
 
-  // Filter sandwich records for selected date
+  // Filter PU sandwich records for selected date
   const dayPuRecords = useMemo(() => {
     return safePuRecords
       .filter((r) => {
         const d = (r.productionDate || r.createdAt || '').slice(0, 10);
         return d === selectedDate;
       })
-      .sort((a, b) => {
-        const timeA = a.createdAt || '';
-        const timeB = b.createdAt || '';
-        return timeA.localeCompare(timeB);
-      });
+      .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
   }, [safePuRecords, selectedDate]);
 
-  // Statistics for foil on this day
+  // Foil statistics for selected date
   const stats = useMemo(() => {
-    const totalUsed = dayRecords.reduce((sum, r) => sum + r.usedMeters, 0);
-    const totalNg = dayRecords.reduce((sum, r) => sum + r.ngMeters, 0);
+    const totalUsed = dayRecords.reduce((sum, r) => sum + (Number(r.usedMeters) || 0), 0);
+    const totalNg = dayRecords.reduce((sum, r) => sum + (Number(r.ngMeters) || 0), 0);
     const totalDeducted = totalUsed + totalNg;
     const yieldRate = totalDeducted > 0 ? (totalUsed / totalDeducted) * 100 : 100;
-    const uniqueSo = Array.from(new Set(dayRecords.map((r) => r.soNumber).filter(Boolean)));
+    const ngRate = totalDeducted > 0 ? (totalNg / totalDeducted) * 100 : 0;
+
+    const uniqueSo = Array.from(
+      new Set(
+        dayRecords
+          .filter((r) => r.cutType !== 'non_so' && r.soNumber && r.soNumber !== 'ไม่มี SO')
+          .map((r) => r.soNumber)
+      )
+    );
+    const nonSoCount = dayRecords.filter(
+      (r) => r.cutType === 'non_so' || !r.soNumber || r.soNumber === 'ไม่มี SO'
+    ).length;
     const uniqueRolls = Array.from(new Set(dayRecords.map((r) => r.foilId).filter(Boolean)));
 
-    // Pattern distribution for this day
     const patternMap = new Map<string, number>();
-    dayRecords.forEach((r) => {
-      patternMap.set(r.pattern, (patternMap.get(r.pattern) || 0) + r.usedMeters);
-    });
-
-    // Width distribution for this day
     const widthMap = new Map<number, number>();
     dayRecords.forEach((r) => {
-      widthMap.set(r.width, (widthMap.get(r.width) || 0) + r.usedMeters);
+      const used = Number(r.usedMeters) || 0;
+      patternMap.set(r.pattern || '-', (patternMap.get(r.pattern || '-') || 0) + used);
+      widthMap.set(Number(r.width) || 0, (widthMap.get(Number(r.width) || 0) || 0) + used);
     });
+
+    const widthBreakdown = Array.from(widthMap.entries())
+      .map(([width, meters]) => ({
+        width,
+        spec: WIDTH_SPECIFICATIONS[width] || '',
+        meters,
+        pct: totalUsed > 0 ? (meters / totalUsed) * 100 : 0,
+      }))
+      .sort((a, b) => b.meters - a.meters);
+
+    const patternBreakdown = Array.from(patternMap.entries())
+      .map(([pattern, meters]) => ({
+        pattern,
+        meters,
+        pct: totalUsed > 0 ? (meters / totalUsed) * 100 : 0,
+      }))
+      .sort((a, b) => b.meters - a.meters);
 
     return {
       totalUsed,
       totalNg,
       totalDeducted,
       yieldRate,
+      ngRate,
       soCount: uniqueSo.length,
+      nonSoCount,
       rollCount: uniqueRolls.length,
       patternMap,
       widthMap,
+      widthBreakdown,
+      patternBreakdown,
     };
   }, [dayRecords]);
 
-  // Statistics for sandwich on this day
+  // PU Sandwich statistics for selected date
   const puStats = useMemo(() => {
     const totalKg = dayPuRecords.reduce((sum, r) => sum + (Number(r.weightUsed) || 0), 0);
     const totalNgKg = dayPuRecords.reduce((sum, r) => sum + (Number(r.ngKg) || 0), 0);
     const totalNgMeters = dayPuRecords.reduce((sum, r) => sum + (Number(r.ngMeters) || 0), 0);
     const totalSoLength = dayPuRecords.reduce((sum, r) => sum + (Number(r.soLengthMeters) || 0), 0);
     const uniqueSo = Array.from(new Set(dayPuRecords.map((r) => r.soNumber).filter(Boolean)));
-
     const ngPercent = totalKg > 0 ? (totalNgKg / totalKg) * 100 : 0;
+
+    const originMap = new Map<string, { meters: number; kg: number }>();
+    dayPuRecords.forEach((r) => {
+      const origin = r.steelOrigin === 'อื่นๆ' ? r.customSteelOrigin || 'อื่นๆ' : r.steelOrigin || 'ไม่ระบุ';
+      const prev = originMap.get(origin) || { meters: 0, kg: 0 };
+      originMap.set(origin, {
+        meters: prev.meters + (Number(r.soLengthMeters) || 0),
+        kg: prev.kg + (Number(r.weightUsed) || 0),
+      });
+    });
+
+    const originBreakdown = Array.from(originMap.entries())
+      .map(([origin, val]) => ({
+        origin,
+        meters: val.meters,
+        kg: val.kg,
+        pct: totalKg > 0 ? (val.kg / totalKg) * 100 : 0,
+      }))
+      .sort((a, b) => b.kg - a.kg);
 
     return {
       count: dayPuRecords.length,
@@ -188,10 +226,11 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
       totalNgMeters: Math.round(totalNgMeters * 100) / 100,
       totalSoLength: Math.round(totalSoLength * 100) / 100,
       ngPercent: Math.round(ngPercent * 100) / 100,
+      originBreakdown,
     };
   }, [dayPuRecords]);
 
-  // Combined flow items chronologically
+  // Combined chronological timeline + search filter
   const combinedFlow = useMemo<DailyFlowItem[]>(() => {
     const list: DailyFlowItem[] = [];
     if (filterLine === 'all' || filterLine === 'foil') {
@@ -214,21 +253,52 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
         });
       });
     }
-    return list.sort((a, b) => a.time.localeCompare(b.time));
-  }, [dayRecords, dayPuRecords, filterLine]);
+    list.sort((a, b) => a.time.localeCompare(b.time));
+
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return list;
+
+    return list.filter((item) => {
+      if (item.type === 'foil') {
+        const r = item.data;
+        return (
+          String(r.soNumber || '').toLowerCase().includes(q) ||
+          String(r.lotNumber || '').toLowerCase().includes(q) ||
+          String(r.rollNumber || '').toLowerCase().includes(q) ||
+          String(r.pattern || '').toLowerCase().includes(q) ||
+          String(r.recordedBy || '').toLowerCase().includes(q) ||
+          String(r.width || '').includes(q)
+        );
+      }
+      const p = item.data;
+      return (
+        String(p.soNumber || '').toLowerCase().includes(q) ||
+        String(p.coilColor || '').toLowerCase().includes(q) ||
+        String(p.coilNumber || '').toLowerCase().includes(q) ||
+        String(p.steelOrigin || '').toLowerCase().includes(q) ||
+        String(p.recordedBy || '').toLowerCase().includes(q)
+      );
+    });
+  }, [dayRecords, dayPuRecords, filterLine, searchQuery]);
 
   // Distinct SOs across both lines on this day
   const distinctDailySo = useMemo(() => {
     const set = new Set<string>();
-    dayRecords.forEach((r) => { if (r.soNumber) set.add(r.soNumber); });
-    dayPuRecords.forEach((p) => { if (p.soNumber) set.add(p.soNumber); });
+    dayRecords.forEach((r) => {
+      if (r.cutType !== 'non_so' && r.soNumber && r.soNumber !== 'ไม่มี SO') {
+        set.add(r.soNumber);
+      }
+    });
+    dayPuRecords.forEach((p) => {
+      if (p.soNumber) set.add(p.soNumber);
+    });
     return Array.from(set);
   }, [dayRecords, dayPuRecords]);
 
-  // Format date display in Thai
+  // Thai date formatting
   const displaySelectedDate = useMemo(() => {
     try {
-      const d = new Date(selectedDate);
+      const d = new Date(selectedDate + 'T12:00:00');
       return d.toLocaleDateString('th-TH', {
         year: 'numeric',
         month: 'long',
@@ -240,24 +310,54 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
     }
   }, [selectedDate]);
 
-  // Chart data: แยกทีละใบตัด ไม่รวมยอด SO เดียวกัน
-  const chartData = useMemo(() => {
+  // Chart data (Foil per cut)
+  const foilChartData = useMemo<Array<{ so: string; used: number; ng: number }>>(() => {
     return dayRecords.map((r, idx) => {
-      const so = r.soNumber || 'ไม่ระบุ SO';
+      const so = r.cutType === 'non_so' || !r.soNumber ? 'ไม่มี SO' : r.soNumber;
       const round = (r.productionRound || '').trim();
-      const label =
-        dayRecords.filter((x) => x.soNumber === r.soNumber).length > 1
-          ? `${so}${round ? ` (${round})` : ` #${idx + 1}`}`
-          : so;
+      const dupCount = dayRecords.filter(
+        (x) => (x.cutType === 'non_so' || !x.soNumber ? 'ไม่มี SO' : x.soNumber) === so
+      ).length;
+      const label = dupCount > 1 ? `${so}${round ? ` (${round})` : ` #${idx + 1}`}` : so;
       return {
         so: label,
         used: Number(r.usedMeters) || 0,
         ng: Number(r.ngMeters) || 0,
-        pattern: r.pattern,
-        recordId: r.id,
       };
     });
   }, [dayRecords]);
+
+  // Chart data (PU Sandwich per job)
+  const puChartData = useMemo<Array<{ so: string; used: number; ng: number }>>(() => {
+    return dayPuRecords.map((p, idx) => {
+      const so = p.soNumber || `งาน #${idx + 1}`;
+      const dupCount = dayPuRecords.filter((x) => x.soNumber === p.soNumber).length;
+      const label = dupCount > 1 ? `${so} #${idx + 1}` : so;
+      return {
+        so: label,
+        used: Number(p.soLengthMeters) || 0,
+        ng: Number(p.ngMeters) || 0,
+      };
+    });
+  }, [dayPuRecords]);
+
+  // Active chart mode based on filter + data availability
+  const activeChartMode = useMemo<'foil' | 'sandwich'>(() => {
+    if (filterLine === 'foil') return 'foil';
+    if (filterLine === 'sandwich') return 'sandwich';
+    if (foilChartData.length === 0 && puChartData.length > 0) return 'sandwich';
+    return chartLineView;
+  }, [filterLine, foilChartData.length, puChartData.length, chartLineView]);
+
+  const activeChartData = activeChartMode === 'foil' ? foilChartData : puChartData;
+
+  // Step selectedDate +/- 1 day
+  const stepDay = (delta: number) => {
+    const d = new Date(selectedDate + 'T12:00:00');
+    d.setDate(d.getDate() + delta);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    setSelectedDate(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
+  };
 
   // Copy daily summary for LINE
   const handleCopyDailySummary = () => {
@@ -267,7 +367,7 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
     }
 
     const lines: string[] = [
-      `📊 ผลการผลิตโรงงานรายวัน (Production Daily Flow)`,
+      `📊 สรุปการผลิตรายวัน (Daily Production)`,
       `🏢 หลังคาเย็นสยาม (ร่มเกล้า)`,
       `📅 วันที่: ${displaySelectedDate} (${selectedDate})`,
       `📦 รวมคำสั่งซื้อทั้งหมด: ${distinctDailySo.length} SO`,
@@ -303,21 +403,27 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
         const r = item.data;
         const sideText = r.isSilverSide ? ' [ท้องเงิน]' : r.isWhiteSide ? ' [ท้องขาว]' : '';
         lines.push(
-          `${idx + 1}. [ฟอยล์] SO: ${r.soNumber} | ล็อต ${r.lotNumber} #${r.rollNumber}` +
-          `\n   - ลาย ${r.pattern}${sideText} หน้า ${r.width}มม.` +
-          `\n   - ตัดได้: ${r.usedMeters.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ม.` +
-          (r.ngMeters > 0 ? ` (NG: ${r.ngMeters.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ม.)` : '') +
-          ` | โดย: ${r.recordedBy || '-'}`
+          `${idx + 1}. [ฟอยล์] SO: ${r.soNumber || 'ไม่มี SO'} | ล็อต ${r.lotNumber} #${r.rollNumber}` +
+            `\n   - ลาย ${r.pattern}${sideText} หน้า ${r.width}มม.` +
+            `\n   - ตัดได้: ${r.usedMeters.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ม.` +
+            (r.ngMeters > 0
+              ? ` (NG: ${r.ngMeters.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ม.)`
+              : '') +
+            ` | โดย: ${r.recordedBy || '-'}`
         );
       } else {
         const p = item.data;
         lines.push(
           `${idx + 1}. [PU แซนวิช] SO: ${p.soNumber} | สี ${p.coilColor} #${p.coilNumber} (${p.thickness}มม.)` +
-          `\n   - ชนิด: ${p.steelOrigin}` +
-          (p.soLengthMeters ? `\n   - ผลิตได้: ${Number(p.soLengthMeters).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ม.` : '') +
-          ` | เหล็กใช้: ${p.weightUsed.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} กก.` +
-          ((p.ngMeters || 0) > 0 || (p.ngKg || 0) > 0 ? ` (NG: ${Number(p.ngMeters || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ม. / ${Number(p.ngKg || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} กก.)` : '') +
-          ` | โดย: ${p.recordedBy || '-'}`
+            `\n   - ชนิด: ${p.steelOrigin}` +
+            (p.soLengthMeters
+              ? `\n   - ผลิตได้: ${Number(p.soLengthMeters).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ม.`
+              : '') +
+            ` | เหล็กใช้: ${p.weightUsed.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} กก.` +
+            ((p.ngMeters || 0) > 0 || (p.ngKg || 0) > 0
+              ? ` (NG: ${Number(p.ngMeters || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ม. / ${Number(p.ngKg || 0).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} กก.)`
+              : '') +
+            ` | โดย: ${p.recordedBy || '-'}`
         );
       }
     });
@@ -325,8 +431,7 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
     lines.push(`─────────────────────────`);
     lines.push(`ระบบบันทึกผลการผลิต Realtime`);
 
-    const textToCopy = lines.join('\n');
-    navigator.clipboard.writeText(textToCopy).then(() => {
+    navigator.clipboard.writeText(lines.join('\n')).then(() => {
       setCopiedDaily(true);
       setTimeout(() => setCopiedDaily(false), 2500);
       if (showToast) {
@@ -335,13 +440,13 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
     });
   };
 
-  // ปฏิทินเดือนของ selectedDate — ไฮไลท์วันที่มีผลิต
+  // Calendar matrix for selectedDate
   const calendarMonth = useMemo(() => {
     const base = new Date(selectedDate + 'T12:00:00');
     const y = base.getFullYear();
     const m = base.getMonth();
     const first = new Date(y, m, 1);
-    const startPad = (first.getDay() + 6) % 7; // จันทร์ = 0
+    const startPad = (first.getDay() + 6) % 7;
     const daysInMonth = new Date(y, m + 1, 0).getDate();
     const prodSet = new Set(availableDates);
     const cells: { day: number | null; iso: string | null; hasProd: boolean }[] = [];
@@ -350,122 +455,197 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
       const iso = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
       cells.push({ day: d, iso, hasProd: prodSet.has(iso) });
     }
-    return { y, m, cells, label: base.toLocaleDateString('th-TH', { month: 'long', year: 'numeric' }) };
+    return {
+      y,
+      m,
+      cells,
+      label: base.toLocaleDateString('th-TH', { month: 'long', year: 'numeric' }),
+    };
   }, [selectedDate, availableDates]);
 
   const shiftCalendarMonth = (delta: number) => {
     const base = new Date(selectedDate + 'T12:00:00');
     base.setMonth(base.getMonth() + delta);
     const iso = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}-01`;
-    // ถ้ามีวันผลิตในเดือนนั้น เลือกวันผลิตล่าสุด ไม่งั้นวัน 1
     const inMonth = availableDates.filter((d) => d.startsWith(iso.slice(0, 7)));
     setSelectedDate(inMonth[0] || iso);
   };
 
+  const totalJobsCount = dayRecords.length + dayPuRecords.length;
+  const foilJobShare = totalJobsCount > 0 ? Math.round((dayRecords.length / totalJobsCount) * 100) : 0;
+  const sandwichJobShare = totalJobsCount > 0 ? 100 - foilJobShare : 0;
+
   return (
-    <div ref={flowContainerRef} className="space-y-3 animate-in fade-in duration-200">
-      {/* หัวข้อกระชับ + ปฏิทิน */}
-      <div className="bg-white rounded-2xl p-3 border border-slate-200 shadow-xs space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
+    <div ref={flowContainerRef} className="space-y-4">
+      {/* Top Command Bar */}
+      <div className="bg-white rounded-2xl p-4 border border-slate-200 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="min-w-0">
-            <h2 className="text-base font-bold text-slate-900 tracking-tight">ผลิตรายวัน</h2>
-            <p className="text-[11px] text-slate-500 truncate">{displaySelectedDate}</p>
-          </div>
-          <button
-            type="button"
-            onClick={handleCopyDailySummary}
-            className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0 ${
-              copiedDaily ? 'bg-emerald-600 text-white' : 'bg-slate-900 text-white'
-            }`}
-          >
-            {copiedDaily ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5 text-amber-400" />}
-            {copiedDaily ? 'คัดลอกแล้ว' : 'คัดลอก'}
-          </button>
-        </div>
-
-        {/* ปฏิทิน — ย่อไว้ก่อน; วันผลิต = จุดสี */}
-        <div className="rounded-xl border border-slate-200 bg-slate-50/80 overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setShowCalendar((v) => !v)}
-            className="w-full flex items-center justify-between gap-2 px-2.5 py-2 text-left cursor-pointer hover:bg-white/70"
-          >
-            <span className="text-[11px] font-bold text-slate-800 flex items-center gap-1.5">
-              <Calendar className="w-3.5 h-3.5 text-amber-600" />
-              {showCalendar ? 'ซ่อนปฏิทิน' : 'แสดงปฏิทิน'}
-              <span className="font-mono font-normal text-slate-500">· {selectedDate}</span>
-            </span>
-            <span className="text-[10px] text-slate-500">
-              {showCalendar ? '▴' : '▾'} มีผลิต {availableDates.length} วัน
-            </span>
-          </button>
-          {showCalendar && (
-            <div className="px-2 pb-2 border-t border-slate-200/80">
-              <div className="flex items-center justify-between my-1.5 px-0.5">
-                <button type="button" onClick={() => shiftCalendarMonth(-1)} className="px-2 py-0.5 text-xs font-bold text-slate-600 hover:bg-white rounded-lg cursor-pointer">‹</button>
-                <span className="text-[11px] font-bold text-slate-800">{calendarMonth.label}</span>
-                <button type="button" onClick={() => shiftCalendarMonth(1)} className="px-2 py-0.5 text-xs font-bold text-slate-600 hover:bg-white rounded-lg cursor-pointer">›</button>
-              </div>
-              <div className="grid grid-cols-7 gap-0.5 text-center text-[10px] text-slate-400 font-medium mb-0.5">
-                {['จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส', 'อา'].map((d) => (
-                  <div key={d}>{d}</div>
-                ))}
-              </div>
-              <div className="grid grid-cols-7 gap-0.5">
-                {calendarMonth.cells.map((c, i) =>
-                  c.day == null ? (
-                    <div key={`e-${i}`} className="h-8" />
-                  ) : (
-                    <button
-                      key={c.iso!}
-                      type="button"
-                      onClick={() => setSelectedDate(c.iso!)}
-                      className={`h-8 rounded-lg text-[11px] font-semibold cursor-pointer relative flex flex-col items-center justify-center ${
-                        c.iso === selectedDate
-                          ? 'bg-amber-500 text-slate-950 shadow-sm'
-                          : 'text-slate-700 hover:bg-white'
-                      }`}
-                      title={c.hasProd ? 'มีผลิต' : undefined}
-                    >
-                      <span className="leading-none">{c.day}</span>
-                      {c.hasProd && (
-                        <span className={`mt-0.5 w-1.5 h-1.5 rounded-full ${c.iso === selectedDate ? 'bg-slate-900' : 'bg-emerald-500'}`} />
-                      )}
-                    </button>
-                  )
-                )}
-              </div>
-              <p className="text-[10px] text-slate-400 mt-1 px-0.5 flex items-center gap-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block" />
-                จุดสี = วันที่มีการผลิต
-              </p>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight">
+                แดชบอร์ดสรุปการผลิตรายวัน
+              </h2>
+              <span className="text-xs font-mono tabular-nums text-slate-500">
+                · {selectedDate}
+              </span>
             </div>
-          )}
+            <p className="text-xs text-slate-500 mt-0.5 truncate">{displaySelectedDate}</p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {/* Quick Date Stepper */}
+            <div className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-50 p-0.5">
+              <button
+                type="button"
+                onClick={() => stepDay(-1)}
+                className="p-1.5 rounded-lg text-slate-600 hover:bg-white hover:text-slate-900 cursor-pointer transition-colors"
+                title="วันก่อนหน้า"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCalendar((v) => !v)}
+                className="px-2.5 py-1 text-xs font-semibold text-slate-800 hover:bg-white rounded-lg cursor-pointer inline-flex items-center gap-1.5 font-mono tabular-nums"
+                title="เลือกวันที่จากปฏิทิน"
+              >
+                <Calendar className="w-3.5 h-3.5 text-amber-600" />
+                <span>{selectedDate}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => stepDay(1)}
+                className="p-1.5 rounded-lg text-slate-600 hover:bg-white hover:text-slate-900 cursor-pointer transition-colors"
+                title="วันถัดไป"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+
+            {selectedDate !== todayStr && (
+              <button
+                type="button"
+                onClick={() => setSelectedDate(todayStr)}
+                className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                วันนี้
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleCopyDailySummary}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                copiedDaily
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-slate-900 hover:bg-slate-800 text-white'
+              }`}
+            >
+              {copiedDaily ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Copy className="w-3.5 h-3.5 text-amber-400" />
+              )}
+              <span>{copiedDaily ? 'คัดลอกแล้ว' : 'คัดลอกสรุปส่ง LINE'}</span>
+            </button>
+
+            {onOpenCutModal && (
+              <button
+                type="button"
+                onClick={onOpenCutModal}
+                className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>บันทึกตัดสต๊อก</span>
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* กรองสาย */}
-        <div className="flex flex-wrap items-center gap-1.5">
+        {/* Collapsible Production Calendar */}
+        {showCalendar && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="flex items-center justify-between mb-2">
+              <button
+                type="button"
+                onClick={() => shiftCalendarMonth(-1)}
+                className="px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-white rounded-lg border border-transparent hover:border-slate-200 cursor-pointer"
+              >
+                ‹ เดือนก่อน
+              </button>
+              <span className="text-xs font-bold text-slate-900">
+                {calendarMonth.label} · มีผลิต {availableDates.length} วัน
+              </span>
+              <button
+                type="button"
+                onClick={() => shiftCalendarMonth(1)}
+                className="px-2.5 py-1 text-xs font-bold text-slate-700 hover:bg-white rounded-lg border border-transparent hover:border-slate-200 cursor-pointer"
+              >
+                เดือนถัดไป ›
+              </button>
+            </div>
+            <div className="grid grid-cols-7 gap-1 text-center text-[11px] text-slate-500 font-semibold mb-1">
+              {['จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส', 'อา'].map((d) => (
+                <div key={d}>{d}</div>
+              ))}
+            </div>
+            <div className="grid grid-cols-7 gap-1">
+              {calendarMonth.cells.map((c, i) =>
+                c.day == null ? (
+                  <div key={`e-${i}`} className="h-8" />
+                ) : (
+                  <button
+                    key={c.iso!}
+                    type="button"
+                    onClick={() => {
+                      setSelectedDate(c.iso!);
+                      setShowCalendar(false);
+                    }}
+                    className={`h-8 rounded-lg text-xs font-semibold font-mono tabular-nums cursor-pointer flex flex-col items-center justify-center transition-colors ${
+                      c.iso === selectedDate
+                        ? 'bg-slate-900 text-amber-300 font-bold'
+                        : c.hasProd
+                        ? 'bg-white text-slate-900 border border-emerald-200 hover:border-emerald-400'
+                        : 'text-slate-500 hover:bg-white'
+                    }`}
+                    title={c.hasProd ? 'มีรายการผลิต' : undefined}
+                  >
+                    <span className="leading-none">{c.day}</span>
+                    {c.hasProd && (
+                      <span
+                        className={`mt-0.5 w-1.5 h-1.5 rounded-full ${
+                          c.iso === selectedDate ? 'bg-amber-400' : 'bg-emerald-500'
+                        }`}
+                      />
+                    )}
+                  </button>
+                )
+              )}
+            </div>
+          </div>
+        )}
 
-          {/* Line Filter Tabs */}
-          <div className="flex flex-wrap items-center gap-1.5">
+        {/* Line Filter & Search */}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pt-1 border-t border-slate-100">
+          <div className="inline-flex items-center bg-slate-100 p-1 rounded-xl gap-1 w-fit">
             <button
               type="button"
               onClick={() => setFilterLine('all')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer font-mono tabular-nums ${
                 filterLine === 'all'
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'bg-white/80 hover:bg-white text-slate-700 border border-amber-200'
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              ทุกสายผลิต ({distinctDailySo.length} SO)
+              ทุกสาย ({totalJobsCount})
             </button>
             <button
               type="button"
               onClick={() => setFilterLine('foil')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer font-mono tabular-nums ${
                 filterLine === 'foil'
-                  ? 'bg-amber-600 text-white shadow-xs'
-                  : 'bg-white/80 hover:bg-white text-slate-700 border border-amber-200'
+                  ? 'bg-amber-600 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               สายติดฟอยล์ ({dayRecords.length})
@@ -473,274 +653,496 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
             <button
               type="button"
               onClick={() => setFilterLine('sandwich')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer font-mono tabular-nums ${
                 filterLine === 'sandwich'
-                  ? 'bg-emerald-700 text-white shadow-xs'
-                  : 'bg-white/80 hover:bg-white text-slate-700 border border-amber-200'
+                  ? 'bg-emerald-700 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               สาย PU แซนวิช ({dayPuRecords.length})
             </button>
           </div>
-        </div>
-      </div>
 
-      {/* ขั้นตอนผลิต (Mind Map) */}
-      <div className="bg-white rounded-3xl p-4 sm:p-6 border border-slate-200 shadow-xs space-y-4">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <Factory className="w-5 h-5 text-amber-600 shrink-0" />
-            <h3 className="font-bold text-slate-900 text-sm sm:text-base truncate">
-              ขั้นตอนผลิต
-            </h3>
-          </div>
-          <span className="text-[10px] text-slate-500 font-mono shrink-0">ฟอยล์ + แซนวิช</span>
-        </div>
-
-        {/* ศูนย์กลาง */}
-        <div className="flex flex-col items-center gap-3">
-          <div className="px-4 py-2.5 rounded-2xl bg-slate-900 text-amber-300 text-sm font-bold shadow-md text-center">
-            ผลิตวันนี้
-            <div className="text-[11px] font-mono text-slate-300 font-normal mt-0.5">
-              {distinctDailySo.length} SO · ฟอยล์ {stats.totalUsed.toLocaleString()} ม. · แซนวิช{' '}
-              {puStats.totalSoLength.toLocaleString()} ม. ({puStats.totalKg.toLocaleString()} กก.)
-            </div>
-          </div>
-
-          {/* ก้านลง */}
-          <div className="w-0.5 h-4 bg-slate-300" />
-
-          {/* 4 โหนดกระจายแบบแผนผัง */}
-          <div className="w-full grid grid-cols-2 gap-2.5 sm:gap-3">
-            <div className="relative p-3 rounded-2xl bg-gradient-to-br from-slate-50 to-amber-50 border border-amber-200 space-y-1">
-              <div className="flex items-center gap-1.5">
-                <span className="w-5 h-5 rounded-full bg-slate-900 text-amber-400 font-mono font-bold text-[10px] flex items-center justify-center">
-                  1
-                </span>
-                <span className="text-[10px] font-mono text-slate-500">Intake</span>
-              </div>
-              <h4 className="font-bold text-slate-900 text-xs sm:text-sm">รับ SO</h4>
-              <p className="text-[10px] text-slate-600 leading-snug">รับใบ SO</p>
-              <p className="text-[11px] font-mono font-bold text-amber-800">
-                {distinctDailySo.length} คำสั่ง
-              </p>
-            </div>
-
-            <div className="relative p-3 rounded-2xl bg-gradient-to-br from-slate-50 to-blue-50 border border-blue-200 space-y-1">
-              <div className="flex items-center gap-1.5">
-                <span className="w-5 h-5 rounded-full bg-blue-700 text-white font-mono font-bold text-[10px] flex items-center justify-center">
-                  2
-                </span>
-                <span className="text-[10px] font-mono text-blue-600">เบิก</span>
-              </div>
-              <h4 className="font-bold text-slate-900 text-xs sm:text-sm">เบิกม้วน / คอยล์</h4>
-              <p className="text-[10px] text-slate-600 leading-snug">เบิกม้วน/คอยล์</p>
-              <p className="text-[11px] font-mono font-bold text-blue-800">
-                ฟอยล์ {stats.rollCount} · แซนวิช {puStats.count}
-              </p>
-            </div>
-
-            <div className="relative p-3 rounded-2xl bg-gradient-to-br from-amber-50 to-orange-50 border border-amber-300 space-y-1">
-              <div className="flex items-center gap-1.5">
-                <span className="w-5 h-5 rounded-full bg-amber-500 text-slate-950 font-mono font-bold text-[10px] flex items-center justify-center">
-                  3
-                </span>
-                <span className="text-[10px] font-mono text-amber-700">ผลิต</span>
-              </div>
-              <h4 className="font-bold text-slate-900 text-xs sm:text-sm">เดินเครื่อง</h4>
-              <p className="text-[10px] text-slate-600 leading-snug">ฉีดโฟม / ประกบฟอยล์หรือเหล็ก</p>
-              <p className="text-[11px] font-mono font-bold text-amber-900">
-                ฟอยล์ {stats.totalUsed.toLocaleString()} ม. · แซนวิช {puStats.totalSoLength.toLocaleString()} ม. ({puStats.totalKg.toLocaleString()} กก.)
-              </p>
-            </div>
-
-            <div className="relative p-3 rounded-2xl bg-gradient-to-br from-emerald-50 to-teal-50 border border-emerald-200 space-y-1">
-              <div className="flex items-center gap-1.5">
-                <span className="w-5 h-5 rounded-full bg-emerald-600 text-white font-mono font-bold text-[10px] flex items-center justify-center">
-                  4
-                </span>
-                <span className="text-[10px] font-mono text-emerald-700">ตัดสต๊อก</span>
-              </div>
-              <h4 className="font-bold text-slate-900 text-xs sm:text-sm">ตรวจรับ & บันทึก</h4>
-              <p className="text-[10px] text-slate-600 leading-snug">คัด NG ตัดสต๊อก Realtime</p>
-              <p className="text-[11px] font-mono font-bold text-emerald-800">
-                NG ฟอยล์ {stats.totalNg.toLocaleString()} ม. · แซนวิช {puStats.totalNgMeters.toLocaleString()} ม. ({puStats.totalNgKg.toLocaleString()} กก.)
-              </p>
-            </div>
+          <div className="relative w-full sm:w-64">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="ค้นหา SO, ล็อต, เบอร์, ผู้บันทึก..."
+              className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-800 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-slate-400"
+            />
           </div>
         </div>
       </div>
 
-      {/* KPI สไลด์ — สายฟอยล์ */}
-      {(filterLine === 'all' || filterLine === 'foil') && (
-        <KpiSlideRow
-          title={`สายฟอยล์ · ${stats.soCount} SO · ${dayRecords.length} รายการ`}
-          cards={[
-            {
-              id: 'foil-used',
-              label: 'ผลิตลงแผ่นจริง',
-              value: stats.totalUsed.toLocaleString('th-TH', {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              }),
-              unit: 'ม.',
-              icon: <CheckCircle2 className="w-4 h-4" />,
-              iconClass: 'bg-emerald-50 text-emerald-600',
-              valueClass: 'text-emerald-700',
-              footer: `${stats.soCount} คำสั่งซื้อ SO`,
-            },
-            {
-              id: 'foil-ng',
-              label: 'NG ฟอยล์',
-              value: stats.totalNg.toLocaleString('th-TH', {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              }),
-              unit: 'ม.',
-              icon: <AlertTriangle className="w-4 h-4" />,
-              iconClass: 'bg-rose-50 text-rose-600',
-              valueClass: stats.totalNg > 0 ? 'text-rose-600' : 'text-slate-400',
-              footer:
-                stats.totalDeducted > 0
-                  ? `${((stats.totalNg / stats.totalDeducted) * 100).toFixed(1)}% ของการตัด`
-                  : 'ไม่มีของเสีย',
-            },
-            {
-              id: 'foil-yield',
-              label: 'Yield',
-              value: `${stats.yieldRate.toFixed(1)}%`,
-              icon: <Award className="w-4 h-4" />,
-              iconClass: 'bg-amber-50 text-amber-600',
-              footer: `รวมตัด ${stats.totalDeducted.toLocaleString('th-TH', { maximumFractionDigits: 1 })} ม. · ${stats.rollCount} ม้วน`,
-            },
-          ]}
-        />
-      )}
-
-      {/* KPI สไลด์ — สายแซนวิช */}
-      {(filterLine === 'all' || filterLine === 'sandwich') && (
-        <KpiSlideRow
-          title={`สายแซนวิช · ${puStats.soCount} SO · ${dayPuRecords.length} รายการ`}
-          cards={[
-            {
-              id: 'pu-len',
-              label: 'ความยาวตามงาน SO',
-              value: puStats.totalSoLength.toLocaleString('th-TH', { minimumFractionDigits: 1 }),
-              unit: 'ม.',
-              icon: <Layers className="w-4 h-4" />,
-              iconClass: 'bg-emerald-50 text-emerald-700',
-              valueClass: 'text-emerald-800',
-              footer: `${puStats.soCount} คำสั่งซื้อ SO`,
-            },
-            {
-              id: 'pu-kg',
-              label: 'น้ำหนักเหล็กใช้จริง',
-              value: puStats.totalKg.toLocaleString('th-TH', {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              }),
-              unit: 'กก.',
-              icon: <CheckCircle2 className="w-4 h-4" />,
-              iconClass: 'bg-slate-100 text-slate-700',
-              valueClass: 'text-slate-800',
-              footer: `≈ ${puStats.totalTons} ตัน`,
-            },
-            {
-              id: 'pu-ng',
-              label: 'NG แซนวิช',
-              value: puStats.totalNgMeters.toLocaleString('th-TH', {
-                minimumFractionDigits: 1,
-                maximumFractionDigits: 2,
-              }),
-              unit: 'ม.',
-              icon: <AlertTriangle className="w-4 h-4" />,
-              iconClass: 'bg-rose-50 text-rose-600',
-              valueClass: puStats.totalNgMeters > 0 ? 'text-rose-600' : 'text-slate-400',
-              footer: `${puStats.totalNgKg.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} กก. (${puStats.ngPercent.toFixed(1)}%)`,
-            },
-          ]}
-        />
-      )}
-
-      {/* Production Breakdown Chart by SO (Foil) */}
-      {(filterLine === 'all' || filterLine === 'foil') && chartData.length > 0 ? (
-        <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="font-bold text-slate-900 text-sm sm:text-base">
-                กราฟยอดผลิตและ NG แยกตามใบตัด (ฟอยล์)
-              </h3>
-              <p className="text-xs text-slate-500">
-                แสดงทีละใบตัด — ไม่รวมยอด SO เดียวกัน · เขียว = ใช้จริง · แดง = NG
-              </p>
-            </div>
-            <span className="text-xs font-mono font-bold text-slate-600">
-              {chartData.length} รายการ
+      {/* KPI Dashboard Summary Grid */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="bg-white rounded-2xl p-4 border border-slate-200 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-500">ออเดอร์ผลิตวันนี้</span>
+            <span className="w-8 h-8 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+              <Factory className="w-4 h-4" />
             </span>
           </div>
+          <div className="mt-2 flex items-baseline gap-1.5">
+            <span className="text-2xl font-black font-mono tabular-nums text-slate-900">
+              {distinctDailySo.length}
+            </span>
+            <span className="text-xs text-slate-500 font-medium">SO</span>
+          </div>
+          <p className="text-[11px] text-slate-500 mt-2 pt-2 border-t border-slate-100 font-mono tabular-nums">
+            รวม {totalJobsCount} ใบงาน · ฟอยล์ {dayRecords.length} · แซนวิช {dayPuRecords.length}
+          </p>
+        </div>
 
-          <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData} margin={{ top: 10, right: 10, left: -10, bottom: 20 }}>
-                <XAxis 
-                  dataKey="so" 
-                  tick={{ fontSize: 11, fill: '#475569' }} 
-                  interval={0}
-                  angle={-15}
-                  textAnchor="end"
-                />
-                <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
-                <Tooltip 
-                  formatter={(value: any) => [`${Number(value || 0).toLocaleString()} ม.`, '']}
-                  contentStyle={{ backgroundColor: '#0f172a', borderRadius: '12px', border: 'none', color: '#fff' }}
-                />
-                <Legend />
-                <Bar dataKey="used" name="ตัดใช้งานจริง (ม.)" fill="#059669" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="ng" name="NG เสีย (ม.)" fill="#e11d48" radius={[4, 4, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
+        <div className="bg-white rounded-2xl p-4 border border-slate-200 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-500">ฟอยล์ลงแผ่นจริง</span>
+            <span className="w-8 h-8 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-4 h-4" />
+            </span>
+          </div>
+          <div className="mt-2 flex items-baseline gap-1.5">
+            <span className="text-2xl font-black font-mono tabular-nums text-emerald-700">
+              {formatMeters(stats.totalUsed)}
+            </span>
+            <span className="text-xs text-slate-500 font-medium">ม.</span>
+          </div>
+          <p className="text-[11px] text-slate-500 mt-2 pt-2 border-t border-slate-100 font-mono tabular-nums">
+            Yield {stats.yieldRate.toFixed(1)}% · ใช้ {stats.rollCount} ม้วน
+          </p>
+        </div>
+
+        <div className="bg-white rounded-2xl p-4 border border-slate-200 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-500">PU แซนวิชผลิตได้</span>
+            <span className="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+              <Layers className="w-4 h-4" />
+            </span>
+          </div>
+          <div className="mt-2 flex items-baseline gap-1.5">
+            <span className="text-2xl font-black font-mono tabular-nums text-slate-900">
+              {formatMeters(puStats.totalSoLength)}
+            </span>
+            <span className="text-xs text-slate-500 font-medium">ม.</span>
+          </div>
+          <p className="text-[11px] text-slate-500 mt-2 pt-2 border-t border-slate-100 font-mono tabular-nums">
+            เหล็ก {puStats.totalKg.toLocaleString('th-TH', { maximumFractionDigits: 1 })} กก. ({puStats.totalTons} ตัน)
+          </p>
+        </div>
+
+        <div className="bg-white rounded-2xl p-4 border border-slate-200 flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-500">ของเสีย NG ประจำวัน</span>
+            <span className="w-8 h-8 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-4 h-4" />
+            </span>
+          </div>
+          <div className="mt-2 flex items-baseline gap-1.5">
+            <span
+              className={`text-2xl font-black font-mono tabular-nums ${
+                stats.totalNg + puStats.totalNgMeters > 0 ? 'text-rose-600' : 'text-slate-400'
+              }`}
+            >
+              {formatMeters(stats.totalNg + puStats.totalNgMeters)}
+            </span>
+            <span className="text-xs text-slate-500 font-medium">ม.</span>
+          </div>
+          <p className="text-[11px] text-slate-500 mt-2 pt-2 border-t border-slate-100 font-mono tabular-nums">
+            ฟอยล์ {formatMeters(stats.totalNg)} ม. ({stats.ngRate.toFixed(1)}%) · แซนวิช {puStats.totalNgKg} กก.
+          </p>
+        </div>
+      </div>
+
+      {/* Horizontal 4-Stage Production Flow Pipeline */}
+      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Workflow className="w-4 h-4 text-amber-600 shrink-0" />
+            <h3 className="text-sm sm:text-base font-bold text-slate-900">
+              ขั้นตอนการผลิตรายวัน (Production Flow Summary)
+            </h3>
+          </div>
+          <span className="text-xs font-mono tabular-nums text-slate-500">
+            ฟอยล์ {foilJobShare}% · แซนวิช {sandwichJobShare}%
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {/* Stage 1: SO Intake */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 flex flex-col justify-between gap-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-mono font-bold text-slate-500">01 · รับงานผลิต</span>
+              <span className="text-xs font-mono font-bold tabular-nums text-slate-900">
+                {distinctDailySo.length} SO
+              </span>
+            </div>
+            <div>
+              <div className="text-sm font-bold text-slate-900">เปิดใบงานเข้าสายผลิต</div>
+              <div className="text-xs text-slate-600 mt-0.5 font-mono tabular-nums">
+                มี SO {stats.soCount + puStats.soCount} · ไม่มี SO {stats.nonSoCount}
+              </div>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden flex">
+              <div
+                className="bg-amber-500 h-full"
+                style={{ width: `${foilJobShare}%` }}
+              />
+              <div
+                className="bg-emerald-600 h-full"
+                style={{ width: `${sandwichJobShare}%` }}
+              />
+            </div>
+          </div>
+
+          {/* Stage 2: Material Issue */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 flex flex-col justify-between gap-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-mono font-bold text-slate-500">02 · เบิกวัตถุดิบ</span>
+              <Package className="w-3.5 h-3.5 text-slate-500" />
+            </div>
+            <div>
+              <div className="text-sm font-bold text-slate-900 font-mono tabular-nums">
+                {stats.rollCount} ม้วน · {puStats.count} คอยล์
+              </div>
+              <div className="text-xs text-slate-600 mt-0.5 font-mono tabular-nums">
+                ตัดรวม {formatMeters(stats.totalDeducted)} ม. · เหล็ก {puStats.totalKg.toLocaleString('th-TH', { maximumFractionDigits: 1 })} กก.
+              </div>
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-slate-500 flex items-center justify-between pt-1 border-t border-slate-200/70">
+              <span>ม้วนฟอยล์เบิกใช้</span>
+              <span className="font-bold text-slate-800">{stats.rollCount} ลูก</span>
+            </div>
+          </div>
+
+          {/* Stage 3: Machine Output */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 flex flex-col justify-between gap-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-mono font-bold text-slate-500">03 · เดินเครื่องผลิต</span>
+              <Scissors className="w-3.5 h-3.5 text-amber-600" />
+            </div>
+            <div>
+              <div className="text-sm font-bold text-slate-900 font-mono tabular-nums">
+                {formatMeters(stats.totalUsed + puStats.totalSoLength)} ม.
+              </div>
+              <div className="text-xs text-slate-600 mt-0.5 font-mono tabular-nums">
+                ฟอยล์ {formatMeters(stats.totalUsed)} ม. · แซนวิช {formatMeters(puStats.totalSoLength)} ม.
+              </div>
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-slate-500 flex items-center justify-between pt-1 border-t border-slate-200/70">
+              <span>ผลผลิตลงแผ่นรวม</span>
+              <span className="font-bold text-emerald-700">{totalJobsCount} รอบตัด</span>
+            </div>
+          </div>
+
+          {/* Stage 4: QC & Stock Out */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 flex flex-col justify-between gap-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-mono font-bold text-slate-500">04 · คัด NG & ตัดสต๊อก</span>
+              <span
+                className={`text-xs font-mono font-bold tabular-nums ${
+                  stats.yieldRate >= 97
+                    ? 'text-emerald-600'
+                    : stats.yieldRate >= 94
+                    ? 'text-amber-600'
+                    : 'text-rose-600'
+                }`}
+              >
+                Yield {stats.yieldRate.toFixed(1)}%
+              </span>
+            </div>
+            <div>
+              <div className="text-sm font-bold text-slate-900 font-mono tabular-nums">
+                NG ฟอยล์ {formatMeters(stats.totalNg)} ม.
+              </div>
+              <div className="text-xs text-slate-600 mt-0.5 font-mono tabular-nums">
+                แซนวิช NG {formatMeters(puStats.totalNgMeters)} ม. ({puStats.ngPercent.toFixed(1)}%)
+              </div>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+              <div
+                className={`h-full ${
+                  stats.yieldRate >= 97
+                    ? 'bg-emerald-600'
+                    : stats.yieldRate >= 94
+                    ? 'bg-amber-500'
+                    : 'bg-rose-600'
+                }`}
+                style={{ width: `${Math.min(100, Math.max(0, stats.yieldRate))}%` }}
+              />
+            </div>
           </div>
         </div>
-      ) : null}
+      </div>
 
-      {/* Detailed Chronological Production Timeline (Flow Table) */}
-      <div className="bg-white rounded-3xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+      {/* Analytics Row: Chart + Material Breakdown */}
+      {(foilChartData.length > 0 || puChartData.length > 0) && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          {/* Left: Output & NG per Job BarChart */}
+          <div className="lg:col-span-7 bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 flex flex-col justify-between space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-bold text-slate-900 text-sm sm:text-base flex items-center gap-1.5">
+                  <BarChart3 className="w-4 h-4 text-emerald-600" />
+                  <span>
+                    กราฟยอดผลิตและ NG รายใบงาน ({activeChartMode === 'foil' ? 'สายฟอยล์' : 'PU แซนวิช'})
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {activeChartMode === 'foil'
+                    ? 'แยกตามใบตัด · เขียว = ลงแผ่นจริง (ม.) · แดง = NG (ม.)'
+                    : 'แยกตามใบงาน · เขียว = ความยาว SO (ม.) · แดง = NG (ม.)'}
+                </p>
+              </div>
+
+              {filterLine === 'all' && foilChartData.length > 0 && puChartData.length > 0 && (
+                <div className="inline-flex bg-slate-100 p-0.5 rounded-lg text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setChartLineView('foil')}
+                    className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                      activeChartMode === 'foil'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    ฟอยล์ ({foilChartData.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChartLineView('sandwich')}
+                    className={`px-2.5 py-1 rounded-md cursor-pointer ${
+                      activeChartMode === 'sandwich'
+                        ? 'bg-white text-slate-900 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    แซนวิช ({puChartData.length})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {activeChartData.length === 0 ? (
+              <div className="h-56 flex items-center justify-center text-xs text-slate-400">
+                ไม่มีข้อมูลกราฟสำหรับสายผลิตที่เลือกในวันนี้
+              </div>
+            ) : (
+              <div className="h-64 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={activeChartData} margin={{ top: 8, right: 8, left: -12, bottom: 20 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                    <XAxis
+                      dataKey="so"
+                      tick={{ fontSize: 11, fill: '#475569' }}
+                      interval={0}
+                      angle={-15}
+                      textAnchor="end"
+                    />
+                    <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
+                    <Tooltip
+                      formatter={(value: unknown) => [
+                        `${Number(value || 0).toLocaleString('th-TH', { maximumFractionDigits: 2 })} ม.`,
+                        '',
+                      ]}
+                      contentStyle={{
+                        backgroundColor: '#0f172a',
+                        borderRadius: '10px',
+                        border: 'none',
+                        color: '#fff',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <Legend wrapperStyle={{ fontSize: '12px' }} />
+                    <Bar
+                      dataKey="used"
+                      name={activeChartMode === 'foil' ? 'ใช้งานจริง (ม.)' : 'ความยาว SO (ม.)'}
+                      fill="#16a34a"
+                      radius={[4, 4, 0, 0]}
+                    />
+                    <Bar
+                      dataKey="ng"
+                      name="NG เสีย (ม.)"
+                      fill="#dc2626"
+                      radius={[4, 4, 0, 0]}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+          </div>
+
+          {/* Right: Width / Pattern / Steel Distribution Dashboard */}
+          <div className="lg:col-span-5 bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 space-y-4">
+            <h3 className="font-bold text-slate-900 text-sm sm:text-base">
+              สัดส่วนการผลิตแยกตามวัตถุดิบ
+            </h3>
+
+            {filterLine !== 'sandwich' && dayRecords.length > 0 && (
+              <div className="space-y-3">
+                {/* Foil by Width */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-600">
+                    <span>ฟอยล์แยกตามหน้ากว้าง</span>
+                    <span className="font-mono tabular-nums text-slate-500">
+                      {formatMeters(stats.totalUsed)} ม.
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {stats.widthBreakdown.map((item) => (
+                      <div key={item.width} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-slate-800 font-mono tabular-nums">
+                            {item.width} มม.
+                            {item.spec ? (
+                              <span className="text-slate-400 font-sans ml-1">· {item.spec}</span>
+                            ) : null}
+                          </span>
+                          <span className="font-mono tabular-nums font-bold text-slate-900">
+                            {formatMeters(item.meters)} ม.{' '}
+                            <span className="text-slate-400 font-normal">
+                              ({item.pct.toFixed(0)}%)
+                            </span>
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                          <div
+                            className="h-full bg-amber-500 rounded-full"
+                            style={{ width: `${Math.min(100, item.pct)}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Foil by Pattern */}
+                <div className="space-y-2 pt-3 border-t border-slate-100">
+                  <div className="text-xs font-semibold text-slate-600">ฟอยล์แยกตามลายท้อง</div>
+                  <div className="space-y-2">
+                    {stats.patternBreakdown.map((item) => {
+                      const pStyle = getPatternStyle(item.pattern);
+                      return (
+                        <div key={item.pattern} className="space-y-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="flex items-center gap-1.5 font-medium text-slate-800">
+                              <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${pStyle.dotClass}`} />
+                              <span>{pStyle.name || item.pattern}</span>
+                            </span>
+                            <span className="font-mono tabular-nums font-bold text-slate-900">
+                              {formatMeters(item.meters)} ม.{' '}
+                              <span className="text-slate-400 font-normal">
+                                ({item.pct.toFixed(0)}%)
+                              </span>
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                            <div
+                              className="h-full bg-slate-800 rounded-full"
+                              style={{ width: `${Math.min(100, item.pct)}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* PU Sandwich Steel Origin Breakdown */}
+            {(filterLine === 'sandwich' || (filterLine === 'all' && dayPuRecords.length > 0)) && (
+              <div
+                className={`space-y-2 ${
+                  filterLine === 'all' && dayRecords.length > 0 ? 'pt-3 border-t border-slate-100' : ''
+                }`}
+              >
+                <div className="flex items-center justify-between text-xs font-semibold text-slate-600">
+                  <span>PU แซนวิชแยกตามชนิดเหล็ก</span>
+                  <span className="font-mono tabular-nums text-slate-500">
+                    {puStats.totalKg.toLocaleString('th-TH', { maximumFractionDigits: 1 })} กก.
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {puStats.originBreakdown.map((item) => (
+                    <div key={item.origin} className="space-y-1">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-slate-800">{item.origin}</span>
+                        <span className="font-mono tabular-nums font-bold text-slate-900">
+                          {item.kg.toLocaleString('th-TH', { maximumFractionDigits: 1 })} กก. ·{' '}
+                          {formatMeters(item.meters)} ม.
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                        <div
+                          className="h-full bg-emerald-600 rounded-full"
+                          style={{ width: `${Math.min(100, item.pct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Detailed Chronological Production Timeline (Ledger Table) */}
+      <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div>
-            <h3 className="font-bold text-slate-900 text-base">
-              ลำดับเวลาการผลิต (Production Timeline Flow)
+            <h3 className="font-bold text-slate-900 text-sm sm:text-base">
+              ลำดับเวลาการผลิต (Production Timeline)
             </h3>
             <p className="text-xs text-slate-500">
-              แสดงรายการตัดตามลำดับเวลาที่เกิดขึ้นจริงในวันที่ {displaySelectedDate}
+              รายการเบิกตัดจริงตามลำดับเวลาในวันที่ {displaySelectedDate}
             </p>
           </div>
-          <span className="px-3 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-mono font-bold">
+          <span className="text-xs font-mono tabular-nums font-semibold text-slate-600">
             {combinedFlow.length} รายการ
           </span>
         </div>
 
         {combinedFlow.length === 0 ? (
-          <div className="p-12 text-center text-slate-400 text-sm font-mono space-y-2">
-            <Workflow className="w-10 h-10 text-slate-300 mx-auto stroke-1" />
-            <p>ไม่มีประวัติการผลิตหรือตัดสต๊อกในวันที่ {selectedDate}</p>
-            <p className="text-xs text-slate-400">
-              สามารถเลือกวันที่อื่นจากกล่องเลือกวันที่ด้านบนเพื่อดูย้อนหลังได้
-            </p>
+          <div className="p-10 text-center text-slate-500 space-y-3">
+            <Workflow className="w-9 h-9 text-slate-300 mx-auto stroke-1" />
+            <div className="space-y-1">
+              <p className="text-sm font-semibold text-slate-700">
+                {searchQuery.trim()
+                  ? `ไม่พบรายการที่ตรงกับ "${searchQuery}"`
+                  : `ไม่มีรายการผลิตในวันที่ ${selectedDate}`}
+              </p>
+              <p className="text-xs text-slate-400">
+                เลือกวันที่อื่นจากปฏิทินด้านบน หรือบันทึกรายการตัดสต๊อกใหม่สำหรับวันนี้
+              </p>
+            </div>
+            {onOpenCutModal && !searchQuery.trim() && (
+              <button
+                type="button"
+                onClick={onOpenCutModal}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>บันทึกตัดสต๊อกวันนี้</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-slate-50 text-slate-500 text-xs uppercase border-b border-slate-200 font-semibold">
+            <table className="w-full text-left text-xs sm:text-sm">
+              <thead className="bg-slate-50 text-slate-600 text-[11px] uppercase border-b border-slate-200 font-semibold">
                 <tr>
-                  <th className="px-4 py-3 text-center w-12">ลำดับ</th>
-                  <th className="px-4 py-3">ประเภท</th>
-                  <th className="px-4 py-3">รหัส SO / ออเดอร์</th>
-                  <th className="px-4 py-3">รายละเอียดวัสดุ (ม้วน/คอล์ย)</th>
-                  <th className="px-4 py-3">หน้ากว้าง / ชนิดเหล็ก</th>
-                  <th className="px-4 py-3">ลายฟอยล์ / ความหนา</th>
-                  <th className="px-4 py-3 text-right">ตัดใช้จริง</th>
-                  <th className="px-4 py-3 text-right">NG เสีย</th>
-                  <th className="px-4 py-3">ผู้บันทึก</th>
+                  <th className="px-3.5 py-2.5 text-center w-12">#</th>
+                  <th className="px-3.5 py-2.5">สายผลิต</th>
+                  <th className="px-3.5 py-2.5">เลขที่ SO / งาน</th>
+                  <th className="px-3.5 py-2.5">ม้วน / คอยล์</th>
+                  <th className="px-3.5 py-2.5">หน้ากว้าง / ชนิดเหล็ก</th>
+                  <th className="px-3.5 py-2.5">ลายฟอยล์ / ความหนา</th>
+                  <th className="px-3.5 py-2.5 text-right">ผลิตใช้จริง</th>
+                  <th className="px-3.5 py-2.5 text-right">NG เสีย</th>
+                  <th className="px-3.5 py-2.5">ผู้บันทึก</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -748,143 +1150,143 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
                   if (item.type === 'foil') {
                     const r = item.data;
                     const pStyle = getPatternStyle(r.pattern);
+                    const isNonSo = r.cutType === 'non_so' || !r.soNumber || r.soNumber === 'ไม่มี SO';
                     return (
-                      <tr key={`foil-${r.id}`} className="hover:bg-slate-50/70 transition-colors">
-                        <td className="px-4 py-3 text-center font-mono text-xs text-slate-400">
+                      <tr key={`foil-${r.id}`} className="hover:bg-slate-50 transition-colors">
+                        <td className="px-3.5 py-2.5 text-center font-mono tabular-nums text-xs text-slate-400">
                           {idx + 1}
                         </td>
-                        <td className="px-4 py-3">
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
-                            ติดฟอยล์
+                        <td className="px-3.5 py-2.5 whitespace-nowrap">
+                          <span className="text-xs font-bold text-amber-700">ฟอยล์</span>
+                        </td>
+                        <td className="px-3.5 py-2.5 font-mono text-xs font-bold text-slate-900 whitespace-nowrap">
+                          {isNonSo ? (
+                            <span className="text-amber-700">
+                              {r.nonSoReason ? `ไม่มี SO (${r.nonSoReason})` : 'ไม่มี SO'}
+                            </span>
+                          ) : (
+                            r.soNumber
+                          )}
+                        </td>
+                        <td className="px-3.5 py-2.5 font-mono text-xs whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1.5 bg-slate-900 text-white px-2 py-0.5 rounded-md">
+                            <span className="text-[10px] font-bold text-amber-400">LOT</span>
+                            <span className="font-bold">{r.lotNumber}</span>
+                            <span className="text-slate-500">·</span>
+                            <span className="font-bold text-amber-300">#{r.rollNumber}</span>
                           </span>
                         </td>
-                        <td className="px-4 py-3">
-                          <span className="font-mono font-bold text-amber-900 text-xs bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                            {r.soNumber}
-                          </span>
+                        <td className="px-3.5 py-2.5 font-mono tabular-nums text-xs font-semibold text-slate-700 whitespace-nowrap">
+                          {r.width} มม.
                         </td>
-                        <td className="px-4 py-3 font-mono text-xs">
-                          <div className="inline-flex items-center gap-1.5 bg-black text-white px-2 py-1 rounded-lg border border-slate-800 shadow-2xs">
-                            <span className="text-[10px] font-black uppercase text-amber-400">LOT.</span>
-                            <span className="lot-number-display text-xs sm:text-sm font-black text-white">{r.lotNumber}</span>
-                            <span className="text-slate-600 font-bold">|</span>
-                            <span className="text-[10px] font-black uppercase text-amber-400">NO.</span>
-                            <span className="lot-number-display text-xs sm:text-sm font-black text-amber-300">#{r.rollNumber}</span>
-                          </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <span className="font-mono text-xs font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200">
-                            {r.width} มม.
-                          </span>
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="flex flex-col gap-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className={`w-3.5 h-3.5 rounded-full shrink-0 ${pStyle.dotClass}`} />
-                              <span className={`px-2 py-0.5 rounded border-2 text-xs font-bold ${pStyle.highlightClass}`}>
-                                {pStyle.name}
-                              </span>
-                            </div>
+                        <td className="px-3.5 py-2.5 text-xs whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${pStyle.dotClass}`} />
+                            <span className="font-semibold text-slate-800">{pStyle.name}</span>
                             {r.isSilverSide && (
-                              <span className="inline-flex items-center gap-1 w-fit px-1.5 py-0.5 rounded-md bg-gradient-to-r from-slate-200 via-zinc-100 to-slate-200 text-slate-900 text-[10px] font-black border border-slate-400 shadow-2xs">
-                                <span className="w-2 h-2 rounded-full bg-gradient-to-br from-slate-400 via-white to-slate-600 ring-1 ring-slate-500 shrink-0" />
-                                <span>เงิน</span>
-                              </span>
+                              <span className="text-[10px] font-bold text-slate-600">· ท้องเงิน</span>
                             )}
                             {r.isWhiteSide && (
-                              <span className="inline-flex items-center gap-1 w-fit px-1.5 py-0.5 rounded-md bg-gradient-to-r from-white via-slate-50 to-slate-100 text-slate-900 text-[10px] font-black border border-slate-400 shadow-2xs">
-                                <span className="w-2 h-2 rounded-full bg-white ring-1 ring-slate-400 shrink-0" />
-                                <span>ขาว</span>
-                              </span>
+                              <span className="text-[10px] font-bold text-slate-600">· ท้องขาว</span>
                             )}
                           </div>
                         </td>
-                        <td className="px-4 py-3 text-right font-mono font-bold text-emerald-700 text-sm">
-                          {r.usedMeters.toLocaleString('th-TH', { minimumFractionDigits: 2 })} ม.
+                        <td className="px-3.5 py-2.5 text-right font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">
+                          {Number(r.usedMeters || 0).toLocaleString('th-TH', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}{' '}
+                          ม.
                         </td>
-                        <td className="px-4 py-3 text-right font-mono text-xs font-semibold text-rose-600">
-                          {r.ngMeters > 0 ? `${r.ngMeters.toLocaleString('th-TH', { minimumFractionDigits: 2 })} ม.` : '-'}
+                        <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-xs font-semibold text-rose-600 whitespace-nowrap">
+                          {Number(r.ngMeters || 0) > 0
+                            ? `${Number(r.ngMeters).toLocaleString('th-TH', {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })} ม.`
+                            : '—'}
                         </td>
-                        <td className="px-4 py-3 text-xs text-slate-600">
-                          <div className="flex items-center gap-1">
-                            <User className="w-3.5 h-3.5 text-slate-400" />
-                            <span>{r.recordedBy || '-'}</span>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  } else {
-                    const p = item.data;
-                    return (
-                      <tr key={`sandwich-${p.id}`} className="hover:bg-emerald-50/40 transition-colors bg-emerald-50/15">
-                        <td className="px-4 py-3 text-center font-mono text-xs text-slate-400">
-                          {idx + 1}
-                        </td>
-                        <td className="px-4 py-3">
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-300 flex items-center gap-1 w-fit">
-                            <Factory className="w-3 h-3" />
-                            PU แซนวิช
+                        <td className="px-3.5 py-2.5 text-xs text-slate-600 whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1">
+                            <User className="w-3 h-3 text-slate-400" />
+                            {r.recordedBy || '-'}
                           </span>
-                        </td>
-                        <td className="px-4 py-3">
-                          <span className="font-mono font-bold text-emerald-900 text-xs bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                            {p.soNumber}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 font-mono text-xs">
-                          <div className="font-bold text-slate-900 font-sans">
-                            สี: {p.coilColor}
-                          </div>
-                          <div className="text-slate-500">
-                            เบอร์คอล์ย: #{p.coilNumber}
-                          </div>
-                        </td>
-                        <td className="px-4 py-3 font-sans text-xs">
-                          <span className={`px-2 py-0.5 rounded-md font-bold text-[10px] border ${
-                            p.steelOrigin === 'เหล็กBlue Scope'
-                              ? 'bg-blue-50 text-blue-700 border-blue-200'
-                              : p.steelOrigin === 'เหล็กนอก'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : 'bg-amber-50 text-amber-700 border-amber-200'
-                          }`}>
-                            {p.steelOrigin}
-                            {p.customSteelOrigin ? ` (${p.customSteelOrigin})` : ''}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-700">
-                          {p.thickness} มม.
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono font-bold text-emerald-800 text-sm">
-                          {p.soLengthMeters ? (
-                            <div>{Number(p.soLengthMeters).toLocaleString('th-TH', { minimumFractionDigits: 1, maximumFractionDigits: 2 })} ม.</div>
-                          ) : (
-                            <div>{p.weightUsed.toLocaleString('th-TH', { minimumFractionDigits: 2 })} กก.</div>
-                          )}
-                          <div className="text-[10px] text-slate-500 font-normal">
-                            (เหล็ก: {p.weightUsed.toLocaleString('th-TH', { minimumFractionDigits: 2 })} กก.)
-                          </div>
-                        </td>
-                        <td className="px-4 py-3 text-right font-mono text-xs font-semibold text-rose-600">
-                          {p.ngMeters > 0 || p.ngKg > 0 ? (
-                            <div>
-                              <div>{p.ngMeters > 0 ? `${Number(p.ngMeters).toLocaleString('th-TH', { minimumFractionDigits: 1, maximumFractionDigits: 2 })} ม.` : `${p.ngKg.toLocaleString('th-TH', { minimumFractionDigits: 2 })} กก.`}</div>
-                              {p.ngKg > 0 && p.ngMeters > 0 ? (
-                                <div className="text-[10px] text-rose-500 font-normal">
-                                  ({p.ngKg.toLocaleString('th-TH', { minimumFractionDigits: 2 })} กก.)
-                                </div>
-                              ) : null}
-                            </div>
-                          ) : '-'}
-                        </td>
-                        <td className="px-4 py-3 text-xs text-slate-600">
-                          <div className="flex items-center gap-1">
-                            <User className="w-3.5 h-3.5 text-slate-400" />
-                            <span>{p.recordedBy || '-'}</span>
-                          </div>
                         </td>
                       </tr>
                     );
                   }
+
+                  const p = item.data;
+                  return (
+                    <tr
+                      key={`sandwich-${p.id}`}
+                      className="hover:bg-emerald-50/30 transition-colors"
+                    >
+                      <td className="px-3.5 py-2.5 text-center font-mono tabular-nums text-xs text-slate-400">
+                        {idx + 1}
+                      </td>
+                      <td className="px-3.5 py-2.5 whitespace-nowrap">
+                        <span className="text-xs font-bold text-emerald-700">PU แซนวิช</span>
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono text-xs font-bold text-slate-900 whitespace-nowrap">
+                        {p.soNumber || 'ไม่มี SO'}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-xs whitespace-nowrap">
+                        <span className="font-semibold text-slate-900">{p.coilColor}</span>
+                        <span className="font-mono text-slate-500 ml-1.5">#{p.coilNumber}</span>
+                      </td>
+                      <td className="px-3.5 py-2.5 text-xs text-slate-700 whitespace-nowrap">
+                        {p.steelOrigin}
+                        {p.customSteelOrigin ? ` (${p.customSteelOrigin})` : ''}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono tabular-nums text-xs font-semibold text-slate-700 whitespace-nowrap">
+                        {p.thickness} มม.
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums font-bold text-emerald-700 whitespace-nowrap">
+                        {p.soLengthMeters ? (
+                          <span>
+                            {Number(p.soLengthMeters).toLocaleString('th-TH', {
+                              minimumFractionDigits: 1,
+                              maximumFractionDigits: 2,
+                            })}{' '}
+                            ม.
+                          </span>
+                        ) : (
+                          <span>
+                            {Number(p.weightUsed || 0).toLocaleString('th-TH', {
+                              minimumFractionDigits: 2,
+                            })}{' '}
+                            กก.
+                          </span>
+                        )}
+                        <span className="block text-[10px] text-slate-400 font-normal">
+                          เหล็ก {Number(p.weightUsed || 0).toLocaleString('th-TH', { minimumFractionDigits: 2 })} กก.
+                        </span>
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-xs font-semibold text-rose-600 whitespace-nowrap">
+                        {Number(p.ngMeters || 0) > 0 || Number(p.ngKg || 0) > 0 ? (
+                          <div>
+                            {Number(p.ngMeters || 0) > 0
+                              ? `${Number(p.ngMeters).toLocaleString('th-TH', {
+                                  minimumFractionDigits: 1,
+                                  maximumFractionDigits: 2,
+                                })} ม.`
+                              : `${Number(p.ngKg).toLocaleString('th-TH', {
+                                  minimumFractionDigits: 2,
+                                })} กก.`}
+                          </div>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-xs text-slate-600 whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1">
+                          <User className="w-3 h-3 text-slate-400" />
+                          {p.recordedBy || '-'}
+                        </span>
+                      </td>
+                    </tr>
+                  );
                 })}
               </tbody>
             </table>

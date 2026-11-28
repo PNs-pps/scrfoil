@@ -1,5 +1,18 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { FoilRoll, StockCutRecord, PuSandwichCutRecord, SOAuditLogItem, CycleCountSession, isRollUnused } from './types';
+import {
+  ChangeLogAction,
+  ChangeLogEntry,
+  ChangeLogFieldDiff,
+  ChangeLogModule,
+  CycleCountSession,
+  FoilRoll,
+  PuSandwichCutRecord,
+  SOAuditLogItem,
+  StaffRole,
+  StaffRoleProfile,
+  StockCutRecord,
+  isRollUnused,
+} from './types';
 import { 
   getStoredRolls, 
   saveStoredRolls, 
@@ -20,12 +33,43 @@ import {
   buildSOAuditLogItem,
   buildSOVerificationLogItem
 } from './utils/auditLogger';
+import {
+  buildChangeLogEntry,
+  buildCutRecordCancelChanges,
+  buildCutRecordConfirmChanges,
+  buildCutRecordCreateChanges,
+  buildCutRecordDeleteChanges,
+  buildCutRecordReallocateChanges,
+  buildCutRecordUpdateChanges,
+  buildCycleCountChanges,
+  buildDeleteDiffs,
+  buildFoilRollCreateChanges,
+  buildFoilRollDeleteChanges,
+  buildFoilRollUpdateChanges,
+  buildRoleChangeChanges,
+  buildSandwichCreateChanges,
+  buildSandwichDeleteChanges,
+  buildSandwichUpdateChanges,
+  buildZeroOutChanges,
+  filterChangeLogsByRole,
+  formatFoilRollTargetLabel,
+  loadPendingChangeLogs,
+  loadStoredChangeLogs,
+  sanitizeFieldDiff,
+  saveStoredChangeLogs,
+} from './utils/changeLogger';
 import { 
   subscribeToFoilRolls, 
   subscribeToStockCutRecords, 
   subscribeToPuSandwichCuts,
   subscribeSOAuditLogs,
   saveSOAuditLogInFirestore,
+  subscribeChangeLogs,
+  saveChangeLogInFirestore,
+  flushChangeLogQueue,
+  subscribeStaffRoles,
+  saveStaffRoleInFirestore,
+  deleteStaffRoleInFirestore,
   isRecentLocalWrite,
   savePuSandwichCutToFirestore,
   savePuSandwichCutsToFirestore,
@@ -89,7 +133,17 @@ import { SOBugInspectorModal } from './components/SOBugInspectorModal';
 import { CycleCountModal } from './components/CycleCountModal';
 import { CycleCountHistoryModal } from './components/CycleCountHistoryModal';
 import { auditAllRollsSOHistory } from './utils/soHistoryAudit';
-import { getUserMode, setUserMode as saveUserMode, isStaffEmail, getStaffEmails, hasOperatorPassword, resetToVisitorMode, UserMode } from './utils/auth';
+import {
+  getUserMode,
+  setUserMode as saveUserMode,
+  isStaffEmail,
+  hasOperatorPassword,
+  resetToVisitorMode,
+  resolveAccountRole,
+  emailToRoleDocId,
+  normalizeEmail,
+  UserMode,
+} from './utils/auth';
 import { confirmAction } from './utils/confirmAction';
 import { isSandboxActive } from './lib/sandbox';
 import { archivedRollsCacheKey } from './lib/localCache';
@@ -199,22 +253,112 @@ export default function App() {
   const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false);
   const [pendingGuardedAction, setPendingGuardedAction] = useState<(() => void) | null>(null);
 
-  // Signed-in Google account (AuthGate guarantees this exists by the time App
-  // mounts, but keep it live here too so the Navbar can show who's signed in
-  // and offer sign-out).
+  // Signed-in Google account & 3-tier RBAC directory + Change Log state
   const [currentUserEmail, setCurrentUserEmail] = useState<string | null>(auth.currentUser?.email || null);
+  const [staffRoles, setStaffRoles] = useState<StaffRoleProfile[]>([]);
+  const staffRolesRef = useRef<StaffRoleProfile[]>([]);
+  useEffect(() => {
+    staffRolesRef.current = staffRoles;
+  }, [staffRoles]);
+
+  const effectiveEmail = currentUserEmail || (isSandboxActive() ? 'ikuyisad@ikwai.com' : null);
+  const accountRole: StaffRole = resolveAccountRole(effectiveEmail, staffRoles);
+  const accountRoleRef = useRef<StaffRole>(accountRole);
+  useEffect(() => {
+    accountRoleRef.current = accountRole;
+  }, [accountRole]);
+
+  const [changeLogs, setChangeLogs] = useState<ChangeLogEntry[]>(() => loadStoredChangeLogs());
+  const [isLoadingChangeLogs, setIsLoadingChangeLogs] = useState<boolean>(false);
+  const [pendingChangeLogCount, setPendingChangeLogCount] = useState<number>(
+    () => loadPendingChangeLogs().length
+  );
+  const [rbacRulesNeeded, setRbacRulesNeeded] = useState<boolean>(false);
+
   useEffect(() => {
     const unsub = subscribeToAuthState((user) => {
       const email = user?.email || null;
       setCurrentUserEmail(email);
       // หากอีเมลไม่ใช่ทีมงานที่ได้รับอนุญาต ให้รีเซ็ตออกจากโหมดคีย์ข้อมูลทันที
-      if (email && !isStaffEmail(email)) {
+      if (email && !isStaffEmail(email, staffRolesRef.current)) {
         resetToVisitorMode();
         setUserMode('visitor');
       }
     });
     return unsub;
   }, []);
+
+  useEffect(() => {
+    if (currentUserEmail && !isSandboxActive() && accountRole === 'visitor') {
+      resetToVisitorMode();
+      setUserMode('visitor');
+    }
+  }, [currentUserEmail, accountRole]);
+
+  // Subscribe to Staff Roles directory (Admin reads all; non-admin reads own doc only)
+  useEffect(() => {
+    if (!effectiveEmail) {
+      setStaffRoles([]);
+      return;
+    }
+    const isAdminUser = accountRole === 'admin';
+    const unsub = subscribeStaffRoles(
+      effectiveEmail,
+      isAdminUser,
+      (rolesList) => {
+        staffRolesRef.current = rolesList;
+        setStaffRoles(rolesList);
+        setRbacRulesNeeded(false);
+      },
+      (err) => {
+        const msg = String(err?.message || '');
+        if (err?.code === 'permission-denied' || /permission|insufficient/i.test(msg)) {
+          setRbacRulesNeeded(true);
+        }
+        console.warn('Staff roles sync note:', msg || err);
+      }
+    );
+    return unsub;
+  }, [effectiveEmail, accountRole === 'admin']);
+
+  // Subscribe to Change Logs scoped strictly by role (Admin = all, Staff = stock/SO only, Visitor = none)
+  useEffect(() => {
+    if (accountRole === 'visitor') {
+      setIsLoadingChangeLogs(false);
+      return;
+    }
+    setIsLoadingChangeLogs(true);
+    const unsub = subscribeChangeLogs(
+      accountRole,
+      (cloudLogs) => {
+        setIsLoadingChangeLogs(false);
+        setRbacRulesNeeded(false);
+        setChangeLogs((prev) => {
+          const map = new Map<string, ChangeLogEntry>();
+          cloudLogs.forEach((l) => map.set(l.id, l));
+          const pendingIds = new Set(loadPendingChangeLogs().map((p) => p.id));
+          prev.forEach((l) => {
+            if (pendingIds.has(l.id) && !map.has(l.id)) map.set(l.id, l);
+          });
+          const merged = Array.from(map.values()).sort(
+            (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+          );
+          const scoped = filterChangeLogsByRole(merged, accountRole);
+          saveStoredChangeLogs(scoped);
+          return scoped;
+        });
+      },
+      (err) => {
+        setIsLoadingChangeLogs(false);
+        const msg = String(err?.message || '');
+        if (err?.code === 'permission-denied' || /permission|insufficient/i.test(msg)) {
+          setRbacRulesNeeded(true);
+        }
+        console.warn('Change logs sync note:', msg || err);
+      }
+    );
+    return unsub;
+  }, [accountRole]);
   const handleSignOut = async () => {
     // Drop editor mode first. Otherwise signing out on a shared tablet leaves the
     // next person to pick it up still in editor mode, with the cut-stock button
@@ -850,7 +994,7 @@ export default function App() {
   //      database. The managed database needs its own rules deployed (same
   //      deny-by-default + isStaff) or it is effectively unprotected.
   const handleSwitchCloud = async () => {
-    if (userMode !== 'editor' && !isStaffEmail(currentUserEmail)) {
+    if (userMode !== 'editor' && !isStaffEmail(currentUserEmail, staffRolesRef.current)) {
       showToast('เฉพาะผู้ดูแลระบบเท่านั้นที่สลับ Cloud ได้ — กรุณาเข้าสู่โหมดคีย์ข้อมูลก่อน', 'error');
       return;
     }
@@ -932,6 +1076,107 @@ export default function App() {
   const [pendingRecordEditCount, setPendingRecordEditCount] = useState<number>(
     () => loadPendingRecordEdits().length
   );
+
+  // Centralized Change Log emitter (persists locally + Firestore + retry queue)
+  const emitChangeLog = (params: {
+    action: ChangeLogAction;
+    module: ChangeLogModule;
+    targetId: string;
+    targetLabel: string;
+    actorName?: string;
+    changes: ChangeLogFieldDiff[];
+    summary?: string;
+    reason?: string;
+  }) => {
+    const actorEmail =
+      normalizeEmail(currentUserEmail) ||
+      normalizeEmail(auth.currentUser?.email) ||
+      (isSandboxActive() ? 'ikuyisad@ikwai.com' : 'unknown@local');
+    const roleForLog = resolveAccountRole(actorEmail, staffRolesRef.current);
+    const entry = buildChangeLogEntry({
+      action: params.action,
+      module: params.module,
+      targetId: params.targetId,
+      targetLabel: params.targetLabel,
+      actorEmail,
+      actorName: params.actorName,
+      actorRole: roleForLog,
+      changes: params.changes,
+      summary: params.summary,
+      reason: params.reason,
+    });
+
+    setChangeLogs((prev) => {
+      const next = filterChangeLogsByRole(
+        [entry, ...prev.filter((l) => l.id !== entry.id)],
+        accountRoleRef.current
+      );
+      saveStoredChangeLogs(next);
+      return next;
+    });
+
+    void saveChangeLogInFirestore(entry).finally(() => {
+      setPendingChangeLogCount(loadPendingChangeLogs().length);
+    });
+  };
+
+  const handleFlushChangeLogs = async () => {
+    await flushChangeLogQueue();
+    setPendingChangeLogCount(loadPendingChangeLogs().length);
+  };
+
+  // Admin-only Staff Role Management
+  const handleSaveStaffRole = async (input: {
+    email: string;
+    displayName?: string;
+    role: StaffRole;
+    isActive: boolean;
+  }) => {
+    if (accountRoleRef.current !== 'admin') {
+      throw new Error('เฉพาะ Admin เท่านั้นที่จัดการสิทธิ์พนักงานได้');
+    }
+    const cleanEmail = normalizeEmail(input.email);
+    const docId = emailToRoleDocId(cleanEmail);
+    const oldProfile =
+      staffRolesRef.current.find((p) => p.id === docId || normalizeEmail(p.email) === cleanEmail) ?? null;
+
+    const saved = await saveStaffRoleInFirestore(input);
+    setStaffRoles((prev) => {
+      const exists = prev.some((p) => p.id === saved.id);
+      const next = exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [...prev, saved];
+      next.sort((a, b) => (a.email || '').localeCompare(b.email || ''));
+      staffRolesRef.current = next;
+      return next;
+    });
+
+    const diffs = buildRoleChangeChanges(saved.email, oldProfile, saved);
+    emitChangeLog({
+      action: 'ROLE_CHANGE',
+      module: 'staff_access',
+      targetId: saved.id,
+      targetLabel: `สิทธิ์พนักงาน ${saved.email}`,
+      changes: diffs.length > 0 ? diffs : buildRoleChangeChanges(saved.email, null, saved),
+    });
+  };
+
+  const handleDeleteStaffRole = async (profile: StaffRoleProfile) => {
+    if (accountRoleRef.current !== 'admin') {
+      throw new Error('เฉพาะ Admin เท่านั้นที่เพิกถอนสิทธิ์พนักงานได้');
+    }
+    await deleteStaffRoleInFirestore(profile.id);
+    setStaffRoles((prev) => {
+      const next = prev.filter((p) => p.id !== profile.id);
+      staffRolesRef.current = next;
+      return next;
+    });
+    emitChangeLog({
+      action: 'ROLE_CHANGE',
+      module: 'staff_access',
+      targetId: profile.id,
+      targetLabel: `เพิกถอนสิทธิ์ ${profile.email}`,
+      changes: buildRoleChangeChanges(profile.email, profile, null),
+    });
+  };
 
   // Manual save all data to Firebase Firestore
   const handleManualSaveToCloud = async () => {
@@ -1042,12 +1287,12 @@ export default function App() {
         // written — the staff allowlist simply does not include this person — so
         // telling them to go publish rules would send them off to change a working
         // security config in an attempt to grant themselves access.
-        if (isStaffEmail(currentUserEmail)) {
+        if (isStaffEmail(currentUserEmail, staffRolesRef.current)) {
           setIsRulesModalOpen(true);
           showToast('ยังไม่ได้เปิดสิทธิ์ Rules ใน Firebase Console', 'info');
         } else if (currentUserEmail) {
           showToast(
-            `บัญชี ${currentUserEmail} ไม่มีสิทธิ์อ่านข้อมูล Cloud (Firestore Rules อนุญาตเฉพาะบัญชีทีมงาน) — ติดต่อผู้ดูแลระบบเพื่อเพิ่มอีเมลใน allowlist`,
+            `บัญชี ${currentUserEmail} ไม่มีสิทธิ์อ่านข้อมูล Cloud (Firestore Rules อนุญาตเฉพาะบัญชีทีมงาน) — ติดต่อผู้ดูแลระบบเพื่อเพิ่มอีเมลในระบบสิทธิ์`,
             'error'
           );
         } else {
@@ -1065,11 +1310,11 @@ export default function App() {
         setSyncStatus('permission-denied');
         // Same split as above: only surface the rules modal to an account that could
         // legitimately pass those rules once published.
-        if (isStaffEmail(currentUserEmail)) {
+        if (isStaffEmail(currentUserEmail, staffRolesRef.current)) {
           setIsRulesModalOpen(true);
         }
         showToast(
-          currentUserEmail && !isStaffEmail(currentUserEmail)
+          currentUserEmail && !isStaffEmail(currentUserEmail, staffRolesRef.current)
             ? `บัญชี ${currentUserEmail} ไม่มีสิทธิ์อ่านข้อมูล Cloud — ติดต่อผู้ดูแลระบบ`
             : 'ยังไม่ได้เปิดสิทธิ์ Rules ใน Firebase Console',
           'info'
@@ -1153,6 +1398,13 @@ export default function App() {
       if (outcome.kind === 'committed') {
         setSyncStatus('connected');
         setLastSyncedTime(new Date().toLocaleTimeString('th-TH'));
+        emitChangeLog({
+          action: 'CREATE',
+          module: 'foil_roll',
+          targetId: newRoll.id,
+          targetLabel: formatFoilRollTargetLabel(newRoll),
+          changes: buildFoilRollCreateChanges(newRoll),
+        });
         showToast(
           `เพิ่มฟอยล์รับเข้าสำเร็จ: ล็อต ${newRoll.lotNumber} #${newRoll.rollNumber} (${formatMeters(newRoll.totalMeters)} ม.) [บันทึกลง Cloud]`
         );
@@ -1163,6 +1415,13 @@ export default function App() {
         // Offline: Firestore is holding this in its own durable outbox and will
         // push it when connectivity returns. Keeping the local copy is correct.
         setSyncStatus('offline');
+        emitChangeLog({
+          action: 'CREATE',
+          module: 'foil_roll',
+          targetId: newRoll.id,
+          targetLabel: formatFoilRollTargetLabel(newRoll),
+          changes: buildFoilRollCreateChanges(newRoll),
+        });
         showToast(
           `เพิ่มฟอยล์ ${newRoll.lotNumber} #${newRoll.rollNumber} ในเครื่องแล้ว — รอสัญญาณเน็ตเพื่อซิงค์ขึ้น Cloud`,
           'info'
@@ -1253,6 +1512,18 @@ export default function App() {
     if (outcome.kind === 'committed') {
       setSyncStatus('connected');
       setLastSyncedTime(new Date().toLocaleTimeString('th-TH'));
+      if (previous) {
+        const rollDiffs = buildFoilRollUpdateChanges(previous, updatedRoll);
+        if (rollDiffs.length > 0) {
+          emitChangeLog({
+            action: 'UPDATE',
+            module: 'foil_roll',
+            targetId: updatedRoll.id,
+            targetLabel: formatFoilRollTargetLabel(updatedRoll),
+            changes: rollDiffs,
+          });
+        }
+      }
       if (writeResult && writeResult.stockProtected) {
         // Cloud ปฏิเสธการเขียนทับยอดคงเหลือ เพราะถูกตัดไปจากอุปกรณ์อื่นแล้ว
         // บันทึกเฉพาะข้อมูลทั่วไป (ล็อต/เบอร์/หมายเหตุ) และคงยอดล่าสุดของ Cloud ไว้
@@ -1268,6 +1539,18 @@ export default function App() {
 
     if (outcome.kind === 'queued') {
       setSyncStatus('offline');
+      if (previous) {
+        const rollDiffs = buildFoilRollUpdateChanges(previous, updatedRoll);
+        if (rollDiffs.length > 0) {
+          emitChangeLog({
+            action: 'UPDATE',
+            module: 'foil_roll',
+            targetId: updatedRoll.id,
+            targetLabel: formatFoilRollTargetLabel(updatedRoll),
+            changes: rollDiffs,
+          });
+        }
+      }
       showToast(
         `แก้ไขม้วน ${updatedRoll.lotNumber} #${updatedRoll.rollNumber} ในเครื่องแล้ว — รอสัญญาณเน็ตเพื่อซิงค์ขึ้น Cloud`,
         'info'
@@ -1347,6 +1630,17 @@ export default function App() {
       commitRolls((prev) => prev.filter((r) => !droppedIds.has(r.id)));
     }
 
+    const acceptedBatchRolls = [...committed, ...queued];
+    acceptedBatchRolls.forEach((r) => {
+      emitChangeLog({
+        action: 'CREATE',
+        module: 'foil_roll',
+        targetId: r.id,
+        targetLabel: formatFoilRollTargetLabel(r),
+        changes: buildFoilRollCreateChanges(r),
+      });
+    });
+
     const numbers = (list: FoilRoll[]) => list.map((r) => r.rollNumber).join(', ');
 
     if (committed.length === newRolls.length) {
@@ -1411,12 +1705,12 @@ export default function App() {
     }
 
     // ตรวจสอบสิทธิ์อีเมลเจ้าหน้าที่ก่อน: หากอีเมลที่ล็อกอินไม่มีสิทธิ์คีย์ข้อมูล ให้บล็อกตั้งแต่ก่อนเปิดหน้าตัดใบงาน
-    if (!currentUserEmail || !isStaffEmail(currentUserEmail)) {
+    if (!currentUserEmail || !isStaffEmail(currentUserEmail, staffRolesRef.current)) {
       setErrorAlert({
         isOpen: true,
         title: 'ไม่มีสิทธิ์เข้าถึงหน้าตัดใบงาน / คีย์ข้อมูล',
         message: `บัญชีที่เข้าสู่ระบบ (${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'}) ไม่มีสิทธิ์คีย์ข้อมูลหรือตัดสต๊อก`,
-        detail: `ระบบเปิดสิทธิ์การคีย์ข้อมูลเฉพาะอีเมลทีมงานที่ได้รับอนุญาตเท่านั้น (${getStaffEmails().join(', ')}) กรุณาสลับบัญชี หรือติดต่อผู้ดูแลระบบ`,
+        detail: 'ระบบเปิดสิทธิ์การคีย์ข้อมูลเฉพาะบัญชี Admin / Staff ที่ได้รับอนุญาตในตั้งค่าเท่านั้น กรุณาสลับบัญชี หรือติดต่อ Admin',
       });
       playFeedback('error');
       return;
@@ -1476,12 +1770,12 @@ export default function App() {
 
   const handleConfirmCutBatchInner = async (batchData: Omit<StockCutRecord, 'id' | 'createdAt'>[]): Promise<void> => {
 
-    if (!currentUserEmail || !isStaffEmail(currentUserEmail)) {
+    if (!currentUserEmail || !isStaffEmail(currentUserEmail, staffRolesRef.current)) {
       setErrorAlert({
         isOpen: true,
         title: 'ไม่มีสิทธิ์ตัดใบงาน',
         message: `บัญชี ${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'} ไม่มีสิทธิ์ตัดสต๊อกหรือบันทึกข้อมูลขึ้น Cloud`,
-        detail: `ระบบเปิดสิทธิ์ให้เฉพาะอีเมลเจ้าหน้าที่ที่ได้รับอนุญาตเท่านั้น (${getStaffEmails().join(', ')})`,
+        detail: 'ระบบเปิดสิทธิ์ให้เฉพาะบัญชี Admin / Staff ที่ได้รับอนุญาตในตั้งค่าเท่านั้น',
       });
       playFeedback('error');
       throw new Error('PERMISSION_DENIED_NOT_STAFF');
@@ -1548,6 +1842,17 @@ export default function App() {
         }
         if (outcome.kind === 'queued') anyQueued = true;
       }
+      createdRecords.forEach((rec) => {
+        emitChangeLog({
+          action: 'CREATE',
+          module: 'foil_cut',
+          targetId: rec.id,
+          targetLabel: `จอง SO ${rec.soNumber || '-'} · ${formatFoilRollTargetLabel(rec)}`,
+          actorName: rec.recordedBy,
+          changes: buildCutRecordCreateChanges(rec),
+        });
+      });
+
       if (anyQueued) {
         setSyncStatus('offline');
         showToast('บันทึกคิวจองในเครื่องแล้ว (รอสัญญาณเพื่อซิงค์ Cloud)', 'info');
@@ -1622,6 +1927,16 @@ export default function App() {
         return [...prev, ...createdRecords.filter((r) => !have.has(r.id))];
       });
       setSyncStatus('offline');
+      createdRecords.forEach((rec) => {
+        emitChangeLog({
+          action: 'CREATE',
+          module: 'foil_cut',
+          targetId: rec.id,
+          targetLabel: `${rec.cutType === 'non_so' ? 'ตัดไม่ใช้ SO' : `ตัด SO ${rec.soNumber || '-'}`} · ${formatFoilRollTargetLabel(rec)}`,
+          actorName: rec.recordedBy,
+          changes: buildCutRecordCreateChanges(rec),
+        });
+      });
       showToast(
         `ตัดสต๊อกบันทึกในเครื่องทันที (ออฟไลน์) — ค้างส่ง ${loadPendingCuts().length} รายการ ระบบจะส่งขึ้น Cloud อัตโนมัติเมื่อมีเน็ต`,
         'info'
@@ -1668,6 +1983,17 @@ export default function App() {
 
       setSyncStatus('connected');
       setLastSyncedTime(new Date().toLocaleTimeString('th-TH'));
+
+      createdRecords.forEach((rec) => {
+        emitChangeLog({
+          action: 'CREATE',
+          module: 'foil_cut',
+          targetId: rec.id,
+          targetLabel: `${rec.cutType === 'non_so' ? 'ตัดไม่ใช้ SO' : `ตัด SO ${rec.soNumber || '-'}`} · ${formatFoilRollTargetLabel(rec)}`,
+          actorName: rec.recordedBy,
+          changes: buildCutRecordCreateChanges(rec),
+        });
+      });
 
       // silent: เสียง/ผลลัพธ์หลักมาจาก CutStockModal (หรือ caller อื่น) — กัน feedback ซ้ำ
       if (createdRecords.length === 1) {
@@ -1730,6 +2056,16 @@ export default function App() {
       });
 
       setSyncStatus('offline');
+      createdRecords.forEach((rec) => {
+        emitChangeLog({
+          action: 'CREATE',
+          module: 'foil_cut',
+          targetId: rec.id,
+          targetLabel: `${rec.cutType === 'non_so' ? 'ตัดไม่ใช้ SO' : `ตัด SO ${rec.soNumber || '-'}`} · ${formatFoilRollTargetLabel(rec)}`,
+          actorName: rec.recordedBy,
+          changes: buildCutRecordCreateChanges(rec),
+        });
+      });
       showToast(
         `ตัดสต๊อกบันทึกในเครื่องแล้ว — ยังไม่ขึ้น Cloud ระบบจะส่งให้อัตโนมัติเมื่อมีสัญญาณ (ค้างอยู่ ${loadPendingCuts().length} รายการ)`,
         'info'
@@ -1891,6 +2227,7 @@ export default function App() {
       setIsOnline(true);
       void flushPendingCutsRef.current();
       void flushPendingRecordEditsRef.current();
+      void handleFlushChangeLogs();
     };
     const handleOffline = () => {
       setIsOnline(false);
@@ -1902,6 +2239,7 @@ export default function App() {
       if (typeof navigator === 'undefined' || navigator.onLine) {
         void flushPendingCutsRef.current();
         void flushPendingRecordEditsRef.current();
+        void handleFlushChangeLogs();
       }
     }, 30000);
 
@@ -2030,11 +2368,24 @@ export default function App() {
       }
 
       // Update local records
+      const prevRec = recordsRef.current.find((r) => r.id === recordId);
       commitRecords((prev) => prev.map((r) => (r.id === result.record.id ? result.record : r)));
 
       if (selectedSODetailRecord && selectedSODetailRecord.id === recordId) {
         setSelectedSODetailRecord(result.record);
       }
+
+      emitChangeLog({
+        action: 'VERIFY',
+        module: 'foil_cut',
+        targetId: result.record.id,
+        targetLabel: `ยืนยันผลิต SO ${soNumber || result.record.soNumber || '-'} · ${formatFoilRollTargetLabel(result.roll)}`,
+        changes: buildCutRecordConfirmChanges(
+          result.record,
+          prevRec?.remainingBefore ?? result.record.remainingBefore,
+          result.roll.remainingMeters
+        ),
+      });
 
       showToast(`ยืนยันการผลิต SO ${soNumber} เรียบร้อย สต๊อกถูกหักตามจริงแล้ว ✅`, 'success');
     } catch (err: any) {
@@ -2065,6 +2416,14 @@ export default function App() {
       if (selectedSODetailRecord && selectedSODetailRecord.id === recordId) {
         setSelectedSODetailRecord(updatedRecord);
       }
+
+      emitChangeLog({
+        action: 'REALLOCATE',
+        module: 'foil_cut',
+        targetId: record.id,
+        targetLabel: `ย้ายม้วน SO ${record.soNumber || '-'}`,
+        changes: buildCutRecordReallocateChanges(record, newRoll),
+      });
 
       setReallocatingRecord(null);
       showToast(`เปลี่ยนม้วนฟอยล์สำหรับ SO ${record.soNumber} ไปยัง LOT ${newRoll.lotNumber} #${newRoll.rollNumber} เรียบร้อย ✅`, 'success');
@@ -2099,6 +2458,15 @@ export default function App() {
         setSelectedSODetailRecord(result.record);
       }
 
+      emitChangeLog({
+        action: 'CANCEL',
+        module: 'foil_cut',
+        targetId: record.id,
+        targetLabel: `ยกเลิกผลิต SO ${record.soNumber || '-'} · ${formatFoilRollTargetLabel(record)}`,
+        changes: buildCutRecordCancelChanges(record, reason),
+        reason,
+      });
+
       setCancellingRecord(null);
       showToast(`ยกเลิกการผลิต SO ${record.soNumber} เรียบร้อยแล้ว`, 'info');
     } catch (err: any) {
@@ -2109,12 +2477,12 @@ export default function App() {
 
   // PU Sandwich Cut Handlers (ไม่ใช้ฟอยล์)
   const handleSavePuSandwichCut = async (record: PuSandwichCutRecord) => {
-    if (!currentUserEmail || !isStaffEmail(currentUserEmail)) {
+    if (!currentUserEmail || !isStaffEmail(currentUserEmail, staffRolesRef.current)) {
       setErrorAlert({
         isOpen: true,
         title: 'ไม่มีสิทธิ์บันทึกตัดแซนวิช',
         message: `บัญชี ${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'} ไม่มีสิทธิ์บันทึกข้อมูลขึ้น Cloud`,
-        detail: `ระบบเปิดสิทธิ์ให้เฉพาะอีเมลเจ้าหน้าที่ที่ได้รับอนุญาตเท่านั้น (${getStaffEmails().join(', ')})`,
+        detail: 'ระบบเปิดสิทธิ์ให้เฉพาะบัญชี Admin / Staff ที่ได้รับอนุญาตในตั้งค่าเท่านั้น',
       });
       playFeedback('error');
       throw new Error('PERMISSION_DENIED_NOT_STAFF');
@@ -2189,6 +2557,28 @@ export default function App() {
     if (outcome.kind === 'committed') {
       setSyncStatus('connected');
       setLastSyncedTime(new Date().toLocaleTimeString('th-TH'));
+      if (oldRecord) {
+        const sDiffs = buildSandwichUpdateChanges(oldRecord, record);
+        if (sDiffs.length > 0) {
+          emitChangeLog({
+            action: 'UPDATE',
+            module: 'sandwich_cut',
+            targetId: record.id,
+            targetLabel: `SO แซนวิช ${record.soNumber || '-'} · ${record.coilColor || ''} #${record.coilNumber || ''}`.trim(),
+            actorName: record.recordedBy,
+            changes: sDiffs,
+          });
+        }
+      } else {
+        emitChangeLog({
+          action: 'CREATE',
+          module: 'sandwich_cut',
+          targetId: record.id,
+          targetLabel: `SO แซนวิช ${record.soNumber || '-'} · ${record.coilColor || ''} #${record.coilNumber || ''}`.trim(),
+          actorName: record.recordedBy,
+          changes: buildSandwichCreateChanges(record),
+        });
+      }
       const metersTxt = record.soLengthMeters ? ` · ${record.soLengthMeters} ม.` : '';
       showToast(
         `${exists ? 'แก้ไข' : 'บันทึก'} SO แซนวิช ${record.soNumber}${metersTxt} สำเร็จ [Cloud]`,
@@ -2210,6 +2600,28 @@ export default function App() {
     }
 
     setSyncStatus('offline');
+    if (oldRecord) {
+      const sDiffs = buildSandwichUpdateChanges(oldRecord, record);
+      if (sDiffs.length > 0) {
+        emitChangeLog({
+          action: 'UPDATE',
+          module: 'sandwich_cut',
+          targetId: record.id,
+          targetLabel: `SO แซนวิช ${record.soNumber || '-'} · ${record.coilColor || ''} #${record.coilNumber || ''}`.trim(),
+          actorName: record.recordedBy,
+          changes: sDiffs,
+        });
+      }
+    } else {
+      emitChangeLog({
+        action: 'CREATE',
+        module: 'sandwich_cut',
+        targetId: record.id,
+        targetLabel: `SO แซนวิช ${record.soNumber || '-'} · ${record.coilColor || ''} #${record.coilNumber || ''}`.trim(),
+        actorName: record.recordedBy,
+        changes: buildSandwichCreateChanges(record),
+      });
+    }
     showToast(`บันทึก SO แซนวิช ${record.soNumber} ในเครื่องแล้ว (รอซิงค์ Cloud)`, 'info');
   };
 
@@ -2219,12 +2631,12 @@ export default function App() {
    * ทุกใบเข้าพร้อมกันหรือไม่มีใบไหนเข้าเลย จึงย้อนทั้งชุดเมื่อ Cloud ปฏิเสธ
    */
   const handleSavePuSandwichBatch = async (newRecords: PuSandwichCutRecord[]) => {
-    if (!currentUserEmail || !isStaffEmail(currentUserEmail)) {
+    if (!currentUserEmail || !isStaffEmail(currentUserEmail, staffRolesRef.current)) {
       setErrorAlert({
         isOpen: true,
         title: 'ไม่มีสิทธิ์บันทึกตัดแซนวิช',
         message: `บัญชี ${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'} ไม่มีสิทธิ์บันทึกข้อมูลขึ้น Cloud`,
-        detail: `ระบบเปิดสิทธิ์ให้เฉพาะอีเมลเจ้าหน้าที่ที่ได้รับอนุญาตเท่านั้น (${getStaffEmails().join(', ')})`,
+        detail: 'ระบบเปิดสิทธิ์ให้เฉพาะบัญชี Admin / Staff ที่ได้รับอนุญาตในตั้งค่าเท่านั้น',
       });
       playFeedback('error');
       throw new Error('PERMISSION_DENIED_NOT_STAFF');
@@ -2263,6 +2675,16 @@ export default function App() {
     if (outcome.kind === 'committed') {
       setSyncStatus('connected');
       setLastSyncedTime(new Date().toLocaleTimeString('th-TH'));
+      newRecords.forEach((rec) => {
+        emitChangeLog({
+          action: 'CREATE',
+          module: 'sandwich_cut',
+          targetId: rec.id,
+          targetLabel: `SO แซนวิช ${rec.soNumber || '-'} · ${rec.coilColor || ''} #${rec.coilNumber || ''}`.trim(),
+          actorName: rec.recordedBy,
+          changes: buildSandwichCreateChanges(rec),
+        });
+      });
       showToast(`บันทึก ${batchLabel} สำเร็จ [Cloud]`, 'success');
       return;
     }
@@ -2278,11 +2700,22 @@ export default function App() {
     }
 
     setSyncStatus('offline');
+    newRecords.forEach((rec) => {
+      emitChangeLog({
+        action: 'CREATE',
+        module: 'sandwich_cut',
+        targetId: rec.id,
+        targetLabel: `SO แซนวิช ${rec.soNumber || '-'} · ${rec.coilColor || ''} #${rec.coilNumber || ''}`.trim(),
+        actorName: rec.recordedBy,
+        changes: buildSandwichCreateChanges(rec),
+      });
+    });
     showToast(`บันทึก ${batchLabel} ในเครื่องแล้ว (รอซิงค์ Cloud)`, 'info');
   };
 
   const handleDeletePuSandwichCut = async (id: string) => {
     const previous = puSandwichRecords;
+    const deletedRecord = previous.find((r) => r.id === id);
     const updated = previous.filter((r) => r.id !== id);
     setPuSandwichRecords(updated);
     saveStoredPuSandwichRecords(updated);
@@ -2290,6 +2723,15 @@ export default function App() {
     const outcome = await trackCloudWrite(deletePuSandwichCutFromFirestore(id));
 
     if (outcome.kind === 'committed') {
+      if (deletedRecord) {
+        emitChangeLog({
+          action: 'DELETE',
+          module: 'sandwich_cut',
+          targetId: deletedRecord.id,
+          targetLabel: `ลบ SO แซนวิช ${deletedRecord.soNumber || '-'}`,
+          changes: buildSandwichDeleteChanges(deletedRecord),
+        });
+      }
       showToast('ลบรายการตัด SO แซนวิชเรียบร้อย');
       return;
     }
@@ -2308,6 +2750,15 @@ export default function App() {
     }
 
     setSyncStatus('offline');
+    if (deletedRecord) {
+      emitChangeLog({
+        action: 'DELETE',
+        module: 'sandwich_cut',
+        targetId: deletedRecord.id,
+        targetLabel: `ลบ SO แซนวิช ${deletedRecord.soNumber || '-'}`,
+        changes: buildSandwichDeleteChanges(deletedRecord),
+      });
+    }
     showToast('ลบรายการแซนวิชในเครื่องแล้ว (รอซิงค์ Cloud)', 'info');
   };
 
@@ -2396,6 +2847,13 @@ export default function App() {
       if (outcome.kind === 'committed') {
         setSyncStatus('connected');
         setLastSyncedTime(new Date().toLocaleTimeString('th-TH'));
+        emitChangeLog({
+          action: 'ADJUST',
+          module: 'foil_roll',
+          targetId: targetRoll.id,
+          targetLabel: formatFoilRollTargetLabel(targetRoll),
+          changes: buildZeroOutChanges(targetRoll, zeroOut, restoredMeters),
+        });
         showToast(
           zeroOut
             ? `ตัดยอดคงเหลือสล็อต ${rollLabel} เป็น 0 เมตรเรียบร้อย [ซิงค์ Cloud]`
@@ -2408,6 +2866,13 @@ export default function App() {
 
       if (outcome.kind === 'queued') {
         setSyncStatus('offline');
+        emitChangeLog({
+          action: 'ADJUST',
+          module: 'foil_roll',
+          targetId: targetRoll.id,
+          targetLabel: formatFoilRollTargetLabel(targetRoll),
+          changes: buildZeroOutChanges(targetRoll, zeroOut, restoredMeters),
+        });
         showToast(
           zeroOut
             ? `${actionText}สล็อต ${rollLabel} เป็น 0 ในเครื่องแล้ว — รอซิงค์ขึ้น Cloud`
@@ -2473,6 +2938,14 @@ export default function App() {
         // removed, but there was no roll left to restore the meters into.
         showToast(`ลบรายการซ้ำ SO ${targetRecord.soNumber} ออกแล้ว (ม้วนต้นทางถูกลบไปก่อนหน้านี้ จึงไม่มีสต๊อกให้คืนยอด) [ซิงค์ Cloud]`, 'info');
       }
+
+      emitChangeLog({
+        action: 'DELETE',
+        module: 'foil_cut',
+        targetId: targetRecord.id,
+        targetLabel: `ลบใบตัด SO ${targetRecord.soNumber || '-'} · ${formatFoilRollTargetLabel(targetRecord)}`,
+        changes: buildCutRecordDeleteChanges(targetRecord),
+      });
     } catch (err: any) {
       console.error('Firebase error while deleting/reverting cut record:', err);
       const isPermissionError = err?.code === 'permission-denied' || err?.message?.includes('permission');
@@ -2501,12 +2974,12 @@ export default function App() {
     updatedRecord: StockCutRecord,
     oldRecord: StockCutRecord
   ) => {
-    if (!currentUserEmail || !isStaffEmail(currentUserEmail)) {
+    if (!currentUserEmail || !isStaffEmail(currentUserEmail, staffRolesRef.current)) {
       setErrorAlert({
         isOpen: true,
         title: 'ไม่มีสิทธิ์แก้ไขประวัติ SO',
         message: `บัญชี ${currentUserEmail || 'ยังไม่ได้เข้าสู่ระบบ'} ไม่มีสิทธิ์แก้ไขข้อมูล`,
-        detail: `ระบบเปิดสิทธิ์ให้เฉพาะอีเมลเจ้าหน้าที่ที่ได้รับอนุญาตเท่านั้น (${getStaffEmails().join(', ')})`,
+        detail: 'ระบบเปิดสิทธิ์ให้เฉพาะบัญชี Admin / Staff ที่ได้รับอนุญาตในตั้งค่าเท่านั้น',
       });
       playFeedback('error');
       throw new Error('PERMISSION_DENIED_NOT_STAFF');
@@ -2595,6 +3068,18 @@ export default function App() {
           return next;
         });
         saveSOAuditLogInFirestore(auditItem);
+      }
+
+      const cutDiffs = buildCutRecordUpdateChanges(oldRecord, finalRec);
+      if (cutDiffs.length > 0) {
+        emitChangeLog({
+          action: 'UPDATE',
+          module: 'foil_cut',
+          targetId: finalRec.id,
+          targetLabel: `แก้ไข SO ${finalRec.soNumber || oldRecord.soNumber || '-'} · ${formatFoilRollTargetLabel(matchingRoll || finalRec)}`,
+          actorName: finalRec.recordedBy,
+          changes: cutDiffs,
+        });
       }
 
       setEditingCutRecord(null);
@@ -2687,6 +3172,18 @@ export default function App() {
       }
       setPendingRecordEditCount(loadPendingRecordEdits().length);
       createBackupSnapshot(rollsRef.current, recordsRef.current, 'realign_chain');
+      const cutDiffs = buildCutRecordUpdateChanges(oldRecord, finalRec);
+      if (cutDiffs.length > 0) {
+        emitChangeLog({
+          action: 'UPDATE',
+          module: 'foil_cut',
+          targetId: finalRec.id,
+          targetLabel: `แก้ไข SO ${finalRec.soNumber || oldRecord.soNumber || '-'} · ${formatFoilRollTargetLabel(matchingRoll || finalRec)}`,
+          actorName: finalRec.recordedBy,
+          changes: cutDiffs,
+        });
+      }
+
       setEditingCutRecord(null);
       setSyncStatus('offline');
       showToast(
@@ -2842,6 +3339,24 @@ export default function App() {
     });
     saveSOAuditLogInFirestore(verifyAuditItem).catch(() => {});
 
+    emitChangeLog({
+      action: 'VERIFY',
+      module: recordType === 'foil' ? 'foil_cut' : 'sandwich_cut',
+      targetId: recordId,
+      targetLabel: `ตรวจรับรอง SO ${soNumber || '-'}`,
+      changes: [
+        sanitizeFieldDiff({
+          field: 'verificationStatus',
+          label: 'สถานะตรวจรับรอง',
+          changeKind: 'update',
+          oldValue: 'รอตรวจ',
+          newValue: 'รับรองแล้ว',
+          delta: null,
+          unit: null,
+        }),
+      ],
+    });
+
     if (committed) {
       showToast(`รับรองความถูกต้อง SO: ${soNumber} เรียบร้อยแล้ว`, 'success');
     } else {
@@ -2874,6 +3389,15 @@ export default function App() {
     if (outcome.kind === 'committed') {
       setSyncStatus('connected');
       setLastSyncedTime(new Date().toLocaleTimeString('th-TH'));
+      if (previous) {
+        emitChangeLog({
+          action: 'DELETE',
+          module: 'foil_roll',
+          targetId: rollId,
+          targetLabel: formatFoilRollTargetLabel(previous),
+          changes: buildFoilRollDeleteChanges(previous),
+        });
+      }
       showToast(`ลบม้วนฟอยล์ ${rollLabel} ออกจากรายการและ Cloud แล้ว`, 'success');
       return;
     }
@@ -2881,6 +3405,15 @@ export default function App() {
     if (outcome.kind === 'queued') {
       // Delete is a plain write, so Firestore's outbox will push it when online.
       setSyncStatus('offline');
+      if (previous) {
+        emitChangeLog({
+          action: 'DELETE',
+          module: 'foil_roll',
+          targetId: rollId,
+          targetLabel: formatFoilRollTargetLabel(previous),
+          changes: buildFoilRollDeleteChanges(previous),
+        });
+      }
       showToast(`ลบม้วน ${rollLabel} ในเครื่องแล้ว — รอสัญญาณเน็ตเพื่อซิงค์ขึ้น Cloud`, 'info');
       return;
     }
@@ -2899,6 +3432,10 @@ export default function App() {
     sumUsed?: number,
     sumNg?: number
   ) => {
+    const prevRoll =
+      rollsRef.current.find((r) => r.id === rollId) ??
+      archivedRollsRef.current.find((r) => r.id === rollId) ??
+      null;
     try {
       // The proposal from the integrity screen was computed from cached records.
       // Recompute from the full record set on Cloud so a partial cache cannot set
@@ -2957,6 +3494,28 @@ export default function App() {
         if (realignedById.size > 0) {
           commitRecords((prev) => prev.map((r) => realignedById.get(r.id) ?? r));
         }
+
+        const fixDiffs = prevRoll ? buildFoilRollUpdateChanges(prevRoll, finalRoll) : [];
+        emitChangeLog({
+          action: 'ADJUST',
+          module: 'integrity_fix',
+          targetId: finalRoll.id,
+          targetLabel: formatFoilRollTargetLabel(finalRoll),
+          changes:
+            fixDiffs.length > 0
+              ? fixDiffs
+              : [
+                  sanitizeFieldDiff({
+                    field: 'remainingMeters',
+                    label: 'ปรับยอดคงเหลือตามใบตัด',
+                    changeKind: 'update',
+                    oldValue: prevRoll?.remainingMeters ?? null,
+                    newValue: finalRoll.remainingMeters,
+                    delta: prevRoll ? round2(finalRoll.remainingMeters - prevRoll.remainingMeters) : null,
+                    unit: 'ม.',
+                  }),
+                ],
+        });
 
         const nextRolls = rollsRef.current;
         const nextRecords = recordsRef.current;
@@ -3079,6 +3638,23 @@ export default function App() {
       }
 
       setStockIntegrityIssues(checkStockIntegrity(rollsRef.current, recordsRef.current));
+      emitChangeLog({
+        action: 'REALLOCATE',
+        module: 'integrity_fix',
+        targetId: rollId,
+        targetLabel: `แยกใบตัดข้ามสเปก (${result.separatedCount} ใบ)`,
+        changes: [
+          sanitizeFieldDiff({
+            field: 'separatedCount',
+            label: 'จำนวนใบตัดที่ย้ายกลับม้วนถูกสเปก',
+            changeKind: 'update',
+            oldValue: 0,
+            newValue: result.separatedCount,
+            delta: result.separatedCount,
+            unit: 'ใบ',
+          }),
+        ],
+      });
       const unresolvedNote =
         result.unresolvedRecords.length > 0
           ? ` (ยังเหลือที่ไม่พบม้วนปลายทาง ${result.unresolvedRecords.length} รายการ)`
@@ -3097,6 +3673,9 @@ export default function App() {
   const handleFixMultipleRolls = async (
     adjustments: Array<{ rollId: string; expectedRemaining: number; sumUsed: number; sumNg: number }>
   ) => {
+    const prevRollsMap = new Map<string, FoilRoll>(
+      [...rollsRef.current, ...archivedRollsRef.current].map((r) => [r.id, r])
+    );
     try {
       const verified = await recomputeAdjustmentsFromServer(adjustments);
       const updated = await reconcileRollsInFirestore(verified);
@@ -3130,6 +3709,27 @@ export default function App() {
           commitRecords((prev) => prev.map((r) => realignedRecords.get(r.id) ?? r));
         }
 
+        const batchDiffs = updated.slice(0, 20).map((u) => {
+          const finalR = realignedRolls.get(u.id) ?? u;
+          const oldR = prevRollsMap.get(u.id);
+          return sanitizeFieldDiff({
+            field: finalR.id,
+            label: formatFoilRollTargetLabel(finalR),
+            changeKind: 'update',
+            oldValue: oldR?.remainingMeters ?? null,
+            newValue: finalR.remainingMeters,
+            delta: oldR ? round2(finalR.remainingMeters - oldR.remainingMeters) : null,
+            unit: 'ม.',
+          });
+        });
+        emitChangeLog({
+          action: 'ADJUST',
+          module: 'integrity_fix',
+          targetId: `batch_${Date.now()}`,
+          targetLabel: `ปรับปรุงยอดหลายม้วน (${updated.length} ม้วน)`,
+          changes: batchDiffs,
+        });
+
         const nextRolls = rollsRef.current;
         const nextRecords = recordsRef.current;
         showToast(`ปรับปรุงยอดคงเหลือตามใบตัด SO อัตโนมัติสำเร็จ ${updated.length} ม้วน เรียบร้อยแล้ว ✅`);
@@ -3147,6 +3747,10 @@ export default function App() {
     rollId: string,
     recordIds: string[]
   ): Promise<{ updatedRecords: StockCutRecord[] }> => {
+    const prevRoll =
+      rollsRef.current.find((r) => r.id === rollId) ??
+      archivedRollsRef.current.find((r) => r.id === rollId) ??
+      null;
     try {
       const { updatedRoll, updatedRecords } = await realignRollCutChainInFirestore(rollId, recordIds);
 
@@ -3170,6 +3774,28 @@ export default function App() {
       const nextRolls = rollsRef.current;
       const nextRecords = recordsRef.current;
       const { result: realignSnapshot } = createBackupSnapshot(nextRolls, nextRecords, 'realign_chain');
+
+      const chainDiffs = prevRoll ? buildFoilRollUpdateChanges(prevRoll, updatedRoll) : [];
+      emitChangeLog({
+        action: 'ADJUST',
+        module: 'integrity_fix',
+        targetId: rollId,
+        targetLabel: `จัดเรียงห่วงโซ่ ${formatFoilRollTargetLabel(updatedRoll)}`,
+        changes:
+          chainDiffs.length > 0
+            ? chainDiffs
+            : [
+                sanitizeFieldDiff({
+                  field: 'remainingMeters',
+                  label: 'จัดเรียงห่วงโซ่คงเหลือใหม่',
+                  changeKind: 'update',
+                  oldValue: prevRoll?.remainingMeters ?? null,
+                  newValue: updatedRoll.remainingMeters,
+                  delta: prevRoll ? round2(updatedRoll.remainingMeters - prevRoll.remainingMeters) : null,
+                  unit: 'ม.',
+                }),
+              ],
+      });
 
       const newIssues = checkStockIntegrity(nextRolls, nextRecords);
       setStockIntegrityIssues(newIssues);
@@ -3306,6 +3932,23 @@ export default function App() {
             saveStoredCutRecords(merged);
             return merged;
           });
+
+          const appliedLineSummaries = toAdjust
+            .filter((l) => !unapplied.has(l.rollId))
+            .map((l) => ({
+              label: `${l.lotNumber} #${l.rollNumber} (${l.width} มม. · ${l.pattern})`,
+              systemRemaining: l.systemRemaining,
+              physicalCount: l.physicalCount,
+              variance: round2(l.physicalCount - l.systemRemaining),
+            }));
+          emitChangeLog({
+            action: 'ADJUST',
+            module: 'cycle_count',
+            targetId: session.id,
+            targetLabel: `ตรวจนับสต๊อกงวด ${session.period}`,
+            actorName: session.countedBy,
+            changes: buildCycleCountChanges(session, createdRecords.length, appliedLineSummaries),
+          });
         }
 
         if (conflicts.length > 0 || failures.length > 0) {
@@ -3360,6 +4003,17 @@ export default function App() {
         return next;
       });
     }
+    emitChangeLog({
+      action: 'DELETE',
+      module: 'cycle_count',
+      targetId: session.id,
+      targetLabel: `ลบงวดตรวจนับสต๊อก ${session.period}`,
+      changes: buildDeleteDiffs([
+        { field: 'period', label: 'งวดตรวจนับ', value: session.period },
+        { field: 'deletedRecordIds', label: 'ใบปรับยอดที่ลบคืน', value: deletedRecordIds.length, unit: 'ใบ' },
+        { field: 'restoredRolls', label: 'ม้วนที่คืนยอด', value: restoredRolls.length, unit: 'ม้วน' },
+      ]),
+    });
   };
 
   // Aggregate metrics
@@ -3801,6 +4455,17 @@ export default function App() {
                 saveStoredPuSandwichRecords(data.puSandwichCuts);
               }
             }}
+            currentUserEmail={effectiveEmail}
+            accountRole={accountRole}
+            changeLogs={changeLogs}
+            isLoadingChangeLogs={isLoadingChangeLogs}
+            pendingChangeLogCount={pendingChangeLogCount}
+            onFlushChangeLogs={handleFlushChangeLogs}
+            staffRoles={staffRoles}
+            onSaveStaffRole={handleSaveStaffRole}
+            onDeleteStaffRole={handleDeleteStaffRole}
+            rbacRulesNeeded={rbacRulesNeeded}
+            onOpenFirebaseRules={() => setIsRulesModalOpen(true)}
           />
         )}
       </main>
@@ -3836,7 +4501,8 @@ export default function App() {
         }}
         editingRecord={editingPuSandwich}
         records={puSandwichRecords}
-        currentUserEmail={currentUserEmail}
+        currentUserEmail={effectiveEmail}
+        staffRoles={staffRoles}
         onSaveCut={handleSavePuSandwichCut}
         onSaveBatch={handleSavePuSandwichBatch}
         onDeleteRecord={(recId) => requireEditorPermission(() => handleDeletePuSandwichCut(recId))}
@@ -3852,7 +4518,8 @@ export default function App() {
         existingRecords={records}
         preselectedRollId={preselectedRollId}
         initialCutMode={cutModalInitialMode}
-        currentUserEmail={currentUserEmail}
+        currentUserEmail={effectiveEmail}
+        staffRoles={staffRoles}
         onConfirmCut={handleConfirmCut}
         onConfirmCutBatch={handleConfirmCutBatch}
         onRollRefreshed={(fresh) => {

@@ -143,3 +143,65 @@ describe('user mode session state', () => {
     expect(localStorage.getItem(modeKey)).toBeNull();
   });
 });
+
+describe('3-tier RBAC role resolution', () => {
+  afterEach(() => {
+    vi.resetModules();
+  });
+
+  it('grants admin role to bootstrap admins regardless of casing', async () => {
+    const { resolveAccountRole, isBootstrapAdminEmail } = await loadAuth();
+    expect(isBootstrapAdminEmail('SorryCo@gmail.com')).toBe(true);
+    expect(isBootstrapAdminEmail('ikuyisad@ikwai.com')).toBe(true);
+    expect(resolveAccountRole('SorryCo@gmail.com', [])).toBe('admin');
+    expect(resolveAccountRole('IKUYISAD@IKWAI.COM', [])).toBe('admin');
+  });
+
+  it('resolves staff and visitor dynamically from staff_roles directory', async () => {
+    const { resolveAccountRole, resolveEffectiveRole, canViewChangeLogs, canManageStaffRoles } =
+      await loadAuth();
+    const roles = [
+      {
+        id: 'op1_at_factory_com',
+        email: 'op1@factory.com',
+        displayName: 'ช่างหนึ่ง',
+        role: 'staff' as const,
+        isActive: true,
+        updatedAt: '2026-11-25T10:00:00Z',
+        updatedBy: 'sorryco@gmail.com',
+      },
+      {
+        id: 'revoked_at_factory_com',
+        email: 'revoked@factory.com',
+        displayName: 'อดีตพนักงาน',
+        role: 'staff' as const,
+        isActive: false,
+        updatedAt: '2026-11-25T10:00:00Z',
+        updatedBy: 'sorryco@gmail.com',
+      },
+    ];
+
+    expect(resolveAccountRole('op1@factory.com', roles)).toBe('staff');
+    expect(resolveAccountRole('revoked@factory.com', roles)).toBe('visitor');
+    expect(resolveAccountRole('guest@factory.com', roles)).toBe('visitor');
+
+    // Shop-floor lock constrains effective role until unlocked
+    expect(resolveEffectiveRole('op1@factory.com', roles, 'visitor')).toBe('visitor');
+    expect(resolveEffectiveRole('op1@factory.com', roles, 'editor')).toBe('staff');
+    expect(resolveEffectiveRole('guest@factory.com', roles, 'editor')).toBe('visitor');
+
+    expect(canViewChangeLogs('admin')).toBe(true);
+    expect(canViewChangeLogs('staff')).toBe(true);
+    expect(canViewChangeLogs('visitor')).toBe(false);
+    expect(canManageStaffRoles('admin')).toBe(true);
+    expect(canManageStaffRoles('staff')).toBe(false);
+  });
+
+  it('generates Firestore-safe deterministic doc IDs from emails', async () => {
+    const { emailToRoleDocId } = await loadAuth();
+    const id = emailToRoleDocId('SorryCo+test@gmail.com');
+    expect(id).toBe('sorryco_test_at_gmail_com');
+    expect(id).toMatch(/^[a-zA-Z0-9_\-]+$/);
+    expect(id.length).toBeLessThanOrEqual(128);
+  });
+});

@@ -2,6 +2,8 @@ import ExcelJS from 'exceljs';
 import { FoilRoll, StockCutRecord, PuSandwichCutRecord, WIDTH_SPECIFICATIONS } from '../types';
 import { formatMeters, todayLocalISO } from './formatters';
 import { countableRecords } from './rollAggregates';
+import { signedTotalDeducted } from './cutDeduction';
+import { normalizePattern, resolveStandardPattern } from './soFormatter';
 
 export interface DateFilterRange {
   startDate: string; // YYYY-MM-DD
@@ -9,8 +11,46 @@ export interface DateFilterRange {
   label?: string;
 }
 
-export type ExportReportType = 'all_master' | 'accounting' | 'purchasing';
+export type ExportReportType = 'monthly_production' | 'pu_sandwich' | 'unused_stock' | 'all_master';
 export type ExportMaterialFilter = 'all' | 'foil' | 'sandwich';
+
+/** ลำดับมาตรฐานของลายท้องฟอยล์ในการจัดเรียงรายงาน Excel */
+export const PATTERN_SORT_ORDER = ['ขาว', 'ดำ', 'ไม้อ่อน', 'ไม้เข้ม', 'เทา', 'กลีบบัว'] as const;
+
+export function getPatternSortRank(pattern: string): number {
+  const resolved = resolveStandardPattern(pattern) ?? normalizePattern((pattern || '').trim());
+  const idx = PATTERN_SORT_ORDER.indexOf(resolved as (typeof PATTERN_SORT_ORDER)[number]);
+  return idx >= 0 ? idx : PATTERN_SORT_ORDER.length;
+}
+
+export function compareWidthPatternLotRoll(
+  a: { width: number; pattern: string; lotNumber: string; rollNumber: string },
+  b: { width: number; pattern: string; lotNumber: string; rollNumber: string }
+): number {
+  const wA = Number(a.width) || 0;
+  const wB = Number(b.width) || 0;
+  if (wA !== wB) return wA - wB;
+
+  const rankA = getPatternSortRank(a.pattern);
+  const rankB = getPatternSortRank(b.pattern);
+  if (rankA !== rankB) return rankA - rankB;
+
+  const normPatA = resolveStandardPattern(a.pattern) ?? normalizePattern(a.pattern || '');
+  const normPatB = resolveStandardPattern(b.pattern) ?? normalizePattern(b.pattern || '');
+  const patComp = normPatA.localeCompare(normPatB, 'th');
+  if (patComp !== 0) return patComp;
+
+  const lotComp = String(a.lotNumber || '').localeCompare(String(b.lotNumber || ''), undefined, {
+    numeric: true,
+    sensitivity: 'base',
+  });
+  if (lotComp !== 0) return lotComp;
+
+  return String(a.rollNumber || '').localeCompare(String(b.rollNumber || ''), undefined, {
+    numeric: true,
+    sensitivity: 'base',
+  });
+}
 
 // Colors for styling
 const STYLES = {
@@ -20,7 +60,7 @@ const STYLES = {
   headerBgAmber: '92400E',      // Amber-800
   headerText: 'FFFFFF',
   subHeaderBg: 'F1F5F9',        // Slate-100
-  zebraRowBg: 'F8FAFC',         // Slate-50
+  zebraRowBg: 'F1F5F9',         // Slate-100 (สลับเฉดสีชัดเจนอ่านแถวยาวง่าย)
   totalRowBg: 'FEF3C7',         // Amber-100
   alertRowBg: 'FEE2E2',         // Rose-100
   borderColor: 'CBD5E1',        // Slate-300
@@ -87,12 +127,34 @@ function styleHeaderRow(row: ExcelJS.Row, bgArgb: string) {
  * Auto-fit column widths based on cell content
  */
 function autoFitColumns(worksheet: ExcelJS.Worksheet, minWidth = 10, maxWidth = 45) {
-  worksheet.columns.forEach((column) => {
+  worksheet.columns.forEach((column, colIdx) => {
+    const colNumber = colIdx + 1;
     let maxLen = 0;
-    column.eachCell?.({ includeEmpty: true }, (cell) => {
+    column.eachCell?.({ includeEmpty: false }, (cell) => {
+      if (cell.isMerged) {
+        if (cell.master && cell.master.address !== cell.address) {
+          return;
+        }
+        const rowNum = Number(cell.row);
+        const rightNeighbor = worksheet.getCell(rowNum, colNumber + 1);
+        if (
+          rightNeighbor.isMerged &&
+          rightNeighbor.master &&
+          rightNeighbor.master.address === cell.address
+        ) {
+          // ข้ามเซลล์ที่ผสานแนวนอนข้ามหลายคอลัมน์ (เช่น หัวรายงาน / แถวรวม) เพื่อไม่ให้คอลัมน์ A กว้างเกินจริง
+          return;
+        }
+      }
       const val = cell.value;
       if (val !== null && val !== undefined) {
-        let str = typeof val === 'object' && 'result' in val ? String(val.result ?? '') : String(val);
+        const str =
+          typeof val === 'object' && 'result' in val
+            ? String(val.result ?? '')
+            : typeof val === 'object' && 'formula' in val
+            ? ''
+            : String(val);
+        if (!str) return;
         // Approx length accounting for Thai characters
         const len = Math.ceil(str.length * 1.15);
         if (len > maxLen) maxLen = len;
@@ -102,120 +164,495 @@ function autoFitColumns(worksheet: ExcelJS.Worksheet, minWidth = 10, maxWidth = 
   });
 }
 
+export interface MonthlyRollUsageLine {
+  id: string;
+  hasSO: boolean;
+  workTypeLabel: string;
+  soLabel: string;
+  usageDate: string;
+  usedMeters: number;
+  ngMeters: number;
+  totalDeducted: number;
+  remainingBefore?: number;
+  remainingAfter: number;
+  recordedBy: string;
+  notes: string;
+  createdAt: string;
+}
+
+export interface MonthlyRollProductionGroup {
+  rollId: string;
+  width: number;
+  pattern: string;
+  lotNumber: string;
+  rollNumber: string;
+  totalMeters: number;
+  currentRemaining: number;
+  carriedForwardMeters: number;
+  receivedInPeriod: boolean;
+  dateReceived?: string;
+  status: string;
+  isZeroedOut: boolean;
+  usages: MonthlyRollUsageLine[];
+  totalUsedMeters: number;
+  totalNgMeters: number;
+  totalDeductedMeters: number;
+}
+
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+function filterValidMonthlyRecords(records: StockCutRecord[]): StockCutRecord[] {
+  return countableRecords(records).filter((rec) => {
+    const td = Number(rec.totalDeducted);
+    // กรองรายการปรับยอดติดลบจากนับสต๊อก (ที่ไม่มีเมตรตัด/NG) ออก
+    if (
+      Number.isFinite(td) &&
+      td < 0 &&
+      Math.abs(Number(rec.usedMeters || 0)) < 0.001 &&
+      Math.abs(Number(rec.ngMeters || 0)) < 0.001
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
 /**
- * สร้างชีทสำหรับฝ่ายบัญชี: ประวัติการเบิกใช้ฟอยล์
+ * จัดกลุ่มการใช้งานรายลูกสำหรับการผลิตประจำเดือน
+ * เรียงลำดับจาก: หน้ากว้าง (Width) -> ท้อง/ลาย (Pattern) -> ล็อต (Lot) -> เบอร์ม้วน (Roll)
+ * และเรียงรายการเบิกใช้ในแต่ละลูกตามวันที่เบิกใช้ (usageDate) จากเก่าไปใหม่
+ * พร้อมคำนวณยอดยกมาจากเดือนก่อนหน้า (carriedForwardMeters) ก่อนรายการ SO
  */
-function buildAccountingFoilSheet(
-  workbook: ExcelJS.Workbook,
+export function buildMonthlyProductionRollGroups(
+  rolls: FoilRoll[],
   records: StockCutRecord[],
-  dateRangeText: string
-) {
-  const ws = workbook.addWorksheet('บัญชี - เบิกใช้ฟอยล์', {
-    views: [{ state: 'frozen', ySplit: 5 }],
+  options?: {
+    startDate?: string;
+    allRecords?: StockCutRecord[];
+  }
+): MonthlyRollProductionGroup[] {
+  const validRecords = filterValidMonthlyRecords(records);
+  const allValidRecords = options?.allRecords
+    ? countableRecords(options.allRecords)
+    : countableRecords(records);
+  const startDate = options?.startDate ? options.startDate.slice(0, 10) : '';
+
+  const groupMap = new Map<string, MonthlyRollProductionGroup>();
+
+  validRecords.forEach((rec) => {
+    const pat = normalizePattern(rec.pattern || '') || '-';
+    const lot = String(rec.lotNumber || '').trim() || '-';
+    const rollNo = String(rec.rollNumber || '').trim() || '-';
+    const w = Number(rec.width) || 0;
+    const key = rec.foilId ? `id:${rec.foilId}` : `meta:${w}|${pat}|${lot}|${rollNo}`;
+
+    const masterRoll = rec.foilId
+      ? rolls.find((r) => r.id === rec.foilId)
+      : rolls.find(
+          (r) =>
+            Number(r.width) === w &&
+            normalizePattern(r.pattern || '') === pat &&
+            String(r.lotNumber || '').trim() === lot &&
+            String(r.rollNumber || '').trim() === rollNo
+        );
+
+    const rawSo = String(rec.soNumber || '').trim();
+    const isNonSo =
+      rec.cutType === 'non_so' ||
+      !rawSo ||
+      rawSo === 'ไม่มี SO' ||
+      rawSo === '-';
+    const workTypeLabel = isNonSo ? 'ไม่มี SO' : 'มี SO';
+    const soLabel = isNonSo
+      ? rec.nonSoReason
+        ? `ไม่มี SO (${rec.nonSoReason})`
+        : rawSo && rawSo !== '-'
+        ? rawSo
+        : 'ไม่มี SO'
+      : rawSo;
+
+    const used = Math.abs(Number(rec.usedMeters || 0));
+    const ng = Math.abs(Number(rec.ngMeters || 0));
+    const totalDed = Math.abs(Number(rec.totalDeducted ?? used + ng));
+    const usageDate = String(rec.usageDate || rec.recordedDate || '').slice(0, 10) || '-';
+    const rawRemBefore = Number(rec.remainingBefore);
+
+    const line: MonthlyRollUsageLine = {
+      id: rec.id,
+      hasSO: !isNonSo,
+      workTypeLabel,
+      soLabel,
+      usageDate,
+      usedMeters: used,
+      ngMeters: ng,
+      totalDeducted: totalDed,
+      remainingBefore: Number.isFinite(rawRemBefore) ? rawRemBefore : undefined,
+      remainingAfter: Number(rec.remainingAfter ?? 0),
+      recordedBy: String(rec.recordedBy || '-').trim() || '-',
+      notes: String(rec.notes || '-').trim() || '-',
+      createdAt: rec.createdAt || '',
+    };
+
+    const existing = groupMap.get(key);
+    if (existing) {
+      existing.usages.push(line);
+      existing.totalUsedMeters += used;
+      existing.totalNgMeters += ng;
+      existing.totalDeductedMeters += totalDed;
+    } else {
+      groupMap.set(key, {
+        rollId: masterRoll?.id || rec.foilId || key,
+        width: w || Number(masterRoll?.width) || 0,
+        pattern: pat !== '-' ? pat : normalizePattern(masterRoll?.pattern || '') || '-',
+        lotNumber: lot !== '-' ? lot : String(masterRoll?.lotNumber || '-').trim() || '-',
+        rollNumber: rollNo !== '-' ? rollNo : String(masterRoll?.rollNumber || '-').trim() || '-',
+        totalMeters: Number(masterRoll?.totalMeters || 0),
+        currentRemaining: Number(masterRoll?.remainingMeters ?? 0),
+        carriedForwardMeters: 0,
+        receivedInPeriod: false,
+        dateReceived: masterRoll?.dateReceived,
+        status: masterRoll?.status || 'active',
+        isZeroedOut: Boolean(masterRoll?.isZeroedOut),
+        usages: [line],
+        totalUsedMeters: used,
+        totalNgMeters: ng,
+        totalDeductedMeters: totalDed,
+      });
+    }
   });
 
-  // Title Block
+  const groups = Array.from(groupMap.values());
+
+  // เรียงลำดับลูก: หน้ากว้าง (น้อย->มาก) -> ท้อง (ขาว, ดำ, ไม้อ่อน, ไม้เข้ม, เทา, กลีบบัว) -> ล็อต -> เบอร์ม้วน
+  groups.sort(compareWidthPatternLotRoll);
+
+  // เรียงรายการใช้งานในแต่ละลูกตามวันที่เบิกใช้ตาม SO และคำนวณยอดยกมาจากเดือนก่อนหน้า
+  groups.forEach((g) => {
+    g.usages.sort((a, b) => {
+      const dateCmp = a.usageDate.localeCompare(b.usageDate);
+      if (dateCmp !== 0) return dateCmp;
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+
+    const firstUsage = g.usages[0];
+    const firstRemBefore = firstUsage?.remainingBefore;
+    const impliedFromFirst = firstUsage
+      ? round2(Math.max(0, firstUsage.remainingAfter + firstUsage.totalDeducted))
+      : undefined;
+
+    if (!startDate) {
+      g.receivedInPeriod = false;
+      g.carriedForwardMeters = round2(
+        Math.max(0, g.totalMeters || firstRemBefore || impliedFromFirst || 0)
+      );
+      return;
+    }
+
+    const matchesGroup = (r: StockCutRecord) => {
+      if (r.foilId && !g.rollId.startsWith('meta:')) {
+        return r.foilId === g.rollId;
+      }
+      return (
+        Number(r.width) === g.width &&
+        normalizePattern(r.pattern || '') === g.pattern &&
+        String(r.lotNumber || '').trim() === g.lotNumber &&
+        String(r.rollNumber || '').trim() === g.rollNumber
+      );
+    };
+
+    const priorRecords = allValidRecords.filter((r) => {
+      if (!matchesGroup(r)) return false;
+      const d = String(r.usageDate || r.recordedDate || '').slice(0, 10);
+      return Boolean(d && d < startDate);
+    });
+
+    if (priorRecords.length > 0) {
+      const priorDeducted = priorRecords.reduce((sum, r) => sum + signedTotalDeducted(r), 0);
+      g.receivedInPeriod = false;
+      g.carriedForwardMeters =
+        g.totalMeters > 0
+          ? round2(Math.max(0, g.totalMeters - priorDeducted))
+          : round2(Math.max(0, firstRemBefore ?? impliedFromFirst ?? 0));
+      return;
+    }
+
+    const receivedDate = String(g.dateReceived || '').slice(0, 10);
+    if (receivedDate && receivedDate >= startDate) {
+      // ถ้ารับเข้าในเดือนนี้ แต่ยอดก่อนตัดใบแรกน้อยกว่ายอดเต็มม้วน (นำเข้ายอดยกมากลางทาง)
+      if (
+        firstRemBefore !== undefined &&
+        g.totalMeters > 0 &&
+        firstRemBefore < g.totalMeters - 0.5
+      ) {
+        g.receivedInPeriod = false;
+        g.carriedForwardMeters = round2(Math.max(0, firstRemBefore));
+      } else {
+        g.receivedInPeriod = true;
+        g.carriedForwardMeters = 0;
+      }
+      return;
+    }
+
+    g.receivedInPeriod = false;
+    g.carriedForwardMeters =
+      firstRemBefore !== undefined
+        ? round2(Math.max(0, firstRemBefore))
+        : g.totalMeters > 0
+        ? round2(g.totalMeters)
+        : round2(Math.max(0, impliedFromFirst ?? 0));
+  });
+
+  return groups;
+}
+
+/**
+ * สร้างชีท "การผลิตประจำเดือน (ฟอยล์)":
+ * เรียงจาก หน้ากว้าง -> ท้อง -> ล็อต -> เบอร์ ของแต่ละลูก
+ * แสดงยอดที่ยกมาจากเดือนก่อนหน้าก่อนรายการ SO และแสดงว่าลูกไหนใช้กับงาน SO อะไร หรือ ไม่มี SO จำนวนเมตรเท่าไหร่ เสียเท่าไหร่ และวันที่เบิกใช้ตาม SO
+ */
+export function buildMonthlyProductionFoilSheet(
+  workbook: ExcelJS.Workbook,
+  rolls: FoilRoll[],
+  records: StockCutRecord[],
+  dateRangeText: string,
+  options?: {
+    startDate?: string;
+    allRecords?: StockCutRecord[];
+  }
+) {
+  const groups = buildMonthlyProductionRollGroups(rolls, records, options);
+  const totalUsageRows = groups.reduce((s, g) => s + g.usages.length, 0);
+
+  const ws = workbook.addWorksheet('การผลิตประจำเดือน (ฟอยล์)', {
+    views: [{ state: 'frozen', ySplit: 4 }],
+  });
+
   ws.mergeCells('A1:P1');
   const titleCell = ws.getCell('A1');
-  titleCell.value = 'หลังคาเย็นสยาม ร่มเกล้า — รายงานสรุปการเบิกใช้วัตถุดิบฟอยล์ (สำหรับฝ่ายบัญชี)';
+  titleCell.value = 'หลังคาเย็นสยาม ร่มเกล้า — รายงานการผลิตประจำเดือน (เรียงตาม หน้ากว้าง > ท้อง > ล็อต > เบอร์)';
   titleCell.font = { name: 'Tahoma', size: 14, bold: true, color: { argb: 'FF1E293B' } };
   titleCell.alignment = { vertical: 'middle', horizontal: 'left' };
   ws.getRow(1).height = 28;
 
   ws.mergeCells('A2:P2');
   const subTitleCell = ws.getCell('A2');
-  subTitleCell.value = `ช่วงเวลาที่เลือก: ${dateRangeText} | วันที่ออกรายงาน: ${todayLocalISO()} | จำนวนทั้งหมด: ${records.length} รายการ`;
+  subTitleCell.value = `ช่วงเวลา: ${dateRangeText} | วันที่ออกรายงาน: ${todayLocalISO()} | รวม ${groups.length} ลูก (${totalUsageRows} รายการเบิกใช้)`;
   subTitleCell.font = { name: 'Tahoma', size: 10, italic: true, color: { argb: 'FF64748B' } };
   ws.getRow(2).height = 20;
 
   ws.addRow([]); // Blank line
 
-  // Headers (Row 4)
   const headers = [
-    'ลำดับ',
-    'วันที่ตัดใช้',
-    'วันที่บันทึก',
-    'เลขที่ SO / รายการ',
-    'ประเภทงาน',
-    'รอบผลิต',
+    'ลำดับลูก',
+    'หน้ากว้าง (มม.)',
+    'ลายท้อง',
     'ล็อต (Lot)',
     'เบอร์ม้วน',
-    'หน้ากว้าง (มม.)',
-    'สเปกลอน',
-    'ลายท้อง',
-    'ด้านหน้า',
-    'เมตรที่ใช้ (ม.)',
+    'ยอดยกมาจากเดือนก่อน (ม.)',
+    'ประเภทงาน',
+    'เลขที่ SO / งานที่ใช้',
+    'วันที่เบิกใช้ตาม SO',
+    'จำนวนเมตรที่ใช้ (ม.)',
     'เมตรเสีย NG (ม.)',
     'รวมตัดสุทธิ (ม.)',
     'คงเหลือหลังตัด (ม.)',
-    'อัตรา NG (%)',
+    'คงเหลือม้วนปัจจุบัน (ม.)',
     'ผู้บันทึก',
-    'หมายเหตุ'
+    'หมายเหตุ',
   ];
 
   const headerRow = ws.addRow(headers);
-  styleHeaderRow(headerRow, STYLES.headerBgNavy);
+  styleHeaderRow(headerRow, STYLES.headerBgAmber);
 
-  // Data rows
   let rowIndex = 5;
-  records.forEach((rec, idx) => {
-    const isSo = rec.cutType !== 'non_so';
-    const spec = WIDTH_SPECIFICATIONS[rec.width] || '-';
-    const used = Number(rec.usedMeters || 0);
-    const ng = Number(rec.ngMeters || 0);
-    const totalDeducted = Number(rec.totalDeducted ?? (used + ng));
-    const sideInfo = rec.isSilverSide ? 'หน้าเงิน' : rec.isWhiteSide ? 'หน้าขาว' : 'มาตรฐาน';
+  const firstDataRow = 5;
 
-    const row = ws.addRow([
-      idx + 1,
-      rec.usageDate || '-',
-      rec.recordedDate || '-',
-      rec.soNumber || '-',
-      isSo ? 'มี SO' : `ไม่ใช้ SO (${rec.nonSoReason || 'ทั่วไป'})`,
-      rec.productionRound || '-',
-      rec.lotNumber || '-',
-      rec.rollNumber || '-',
-      rec.width || '-',
-      spec,
-      rec.pattern || '-',
-      sideInfo,
-      used,
-      ng,
-      totalDeducted,
-      Number(rec.remainingAfter ?? 0),
-      { formula: `IF(M${rowIndex}>0, N${rowIndex}/M${rowIndex}, 0)` },
-      rec.recordedBy || '-',
-      rec.notes || '-'
+  groups.forEach((group, groupIdx) => {
+    const groupStartRow = rowIndex;
+    const isAltGroup = groupIdx % 2 === 1;
+    const isRollDepleted =
+      group.isZeroedOut || group.status === 'depleted' || group.currentRemaining <= 0;
+
+    group.usages.forEach((usage, usageIdx) => {
+      const isFirstInRoll = usageIdx === 0;
+      const row = ws.addRow([
+        isFirstInRoll ? groupIdx + 1 : '',
+        isFirstInRoll ? (group.width || '-') : '',
+        isFirstInRoll ? group.pattern : '',
+        isFirstInRoll ? group.lotNumber : '',
+        isFirstInRoll ? group.rollNumber : '',
+        isFirstInRoll ? group.carriedForwardMeters : '',
+        usage.workTypeLabel,
+        usage.soLabel,
+        usage.usageDate,
+        usage.usedMeters,
+        usage.ngMeters,
+        usage.totalDeducted,
+        usage.remainingAfter,
+        isFirstInRoll ? group.currentRemaining : '',
+        usage.recordedBy,
+        usage.notes,
+      ]);
+
+      row.height = 22;
+      const isMergedRollCol = (colNumber: number) =>
+        (colNumber >= 1 && colNumber <= 6) || colNumber === 14;
+      const hasMultipleRowsInGroup = group.usages.length > 1;
+      const isOddRowLine = usageIdx % 2 === 1;
+
+      row.eachCell((cell, colNumber) => {
+        applyCellBorder(cell);
+        cell.font = { name: 'Tahoma', size: 10 };
+
+        if (isRollDepleted) {
+          // ลูกที่หมดแล้ว: สลับเฉด Rose-100 กับ Rose-50 ในแถวรายละเอียด เพื่อให้อ่านแถวยาวง่าย
+          const depletedColor =
+            hasMultipleRowsInGroup && !isMergedRollCol(colNumber) && isOddRowLine
+              ? 'FFFFF1F2'
+              : 'FFFEE2E2';
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: depletedColor },
+          };
+        } else if (hasMultipleRowsInGroup) {
+          // ลูกที่มีหลายแถว: คอลัมน์ผสานใช้สีตามลำดับลูก, คอลัมน์รายละเอียดสลับเฉดทุกแถวเพื่อให้อ่านตามแนวนอนได้ง่าย
+          const cellBg = isMergedRollCol(colNumber)
+            ? isAltGroup
+              ? `FF${STYLES.zebraRowBg}`
+              : 'FFFFFFFF'
+            : isOddRowLine
+            ? `FF${STYLES.zebraRowBg}`
+            : 'FFFFFFFF';
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: cellBg },
+          };
+        } else {
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: isAltGroup ? `FF${STYLES.zebraRowBg}` : 'FFFFFFFF' },
+          };
+        }
+
+        if ([1, 2, 3, 4, 5, 7, 9, 15].includes(colNumber)) {
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        } else if ([6, 10, 11, 12, 13, 14].includes(colNumber)) {
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          if (cell.value !== '') {
+            cell.numFmt = '#,##0.00';
+          }
+        } else {
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        }
+
+        if (isFirstInRoll && [2, 3, 4, 5].includes(colNumber)) {
+          cell.font = {
+            name: 'Tahoma',
+            size: 10,
+            bold: true,
+            color: { argb: isRollDepleted ? 'FF991B1B' : 'FF0F172A' },
+          };
+        }
+
+        if (isFirstInRoll && colNumber === 6) {
+          cell.font = {
+            name: 'Tahoma',
+            size: 10,
+            bold: true,
+            color: {
+              argb: isRollDepleted
+                ? 'FF991B1B'
+                : group.carriedForwardMeters > 0
+                ? 'FF1E40AF'
+                : 'FF64748B',
+            },
+          };
+        }
+
+        if (isFirstInRoll && colNumber === 14 && isRollDepleted) {
+          cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF991B1B' } };
+        }
+
+        if (colNumber === 7) {
+          cell.font = {
+            name: 'Tahoma',
+            size: 10,
+            bold: true,
+            color: { argb: usage.hasSO ? 'FF065F46' : 'FFB45309' },
+          };
+        }
+        if (colNumber === 11 && usage.ngMeters > 0) {
+          cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FFDC2626' } };
+        }
+      });
+
+      rowIndex++;
+    });
+
+    const groupEndRow = rowIndex - 1;
+
+    // ผสานเซลล์ ลำดับลูก, หน้ากว้าง, ท้อง, ล็อต, เบอร์, ยอดยกมาจากเดือนก่อน และ คงเหลือม้วนปัจจุบัน เมื่อลูกนั้นมีมากกว่า 1 แถว
+    if (groupEndRow > groupStartRow) {
+      ['A', 'B', 'C', 'D', 'E', 'F', 'N'].forEach((colLetter) => {
+        ws.mergeCells(`${colLetter}${groupStartRow}:${colLetter}${groupEndRow}`);
+        const master = ws.getCell(`${colLetter}${groupStartRow}`);
+        master.alignment = {
+          vertical: 'middle',
+          horizontal: colLetter === 'F' || colLetter === 'N' ? 'right' : 'center',
+          wrapText: true,
+        };
+      });
+    }
+
+    const baseStatusText = isRollDepleted ? 'หมดแล้ว' : 'พร้อมใช้';
+    const rollStatusSummary = group.receivedInPeriod
+      ? `รับใหม่ในเดือน (${formatMeters(group.totalMeters)} ม.) · ${baseStatusText}`
+      : baseStatusText;
+
+    // แถวสรุปรวมของม้วนนี้ (ใช้ SUBTOTAL(9,...) เพื่อไม่ให้ซ้ำกับ Grand Total)
+    const subRow = ws.addRow([
+      `รวมลูกที่ ${groupIdx + 1} (${group.width || '-'} มม. · ${group.pattern} · ${group.lotNumber} #${group.rollNumber})`,
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      `${group.usages.length} รายการ`,
+      '',
+      { formula: `SUBTOTAL(9,J${groupStartRow}:J${groupEndRow})` },
+      { formula: `SUBTOTAL(9,K${groupStartRow}:K${groupEndRow})` },
+      { formula: `SUBTOTAL(9,L${groupStartRow}:L${groupEndRow})` },
+      '-',
+      group.currentRemaining,
+      '',
+      rollStatusSummary,
     ]);
 
-    row.height = 22;
+    ws.mergeCells(`A${rowIndex}:G${rowIndex}`);
+    subRow.height = 22;
+    subRow.eachCell((cell, colNumber) => {
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: isRollDepleted ? 'FFFECACA' : 'FFE2E8F0' },
+      };
+      cell.font = {
+        name: 'Tahoma',
+        size: 10,
+        bold: true,
+        color: { argb: isRollDepleted ? 'FF991B1B' : 'FF0F172A' },
+      };
+      applyCellBorder(cell, 'thin');
 
-    // Cell styling & formatting
-    row.eachCell((cell, colNumber) => {
-      applyCellBorder(cell);
-      cell.font = { name: 'Tahoma', size: 10 };
-
-      // Alternating background
-      if (idx % 2 === 1) {
-        cell.fill = {
-          type: 'pattern',
-          pattern: 'solid',
-          fgColor: { argb: `FF${STYLES.zebraRowBg}` }
-        };
-      }
-
-      // Column Alignments & Number formats
-      if ([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 18].includes(colNumber)) {
+      if ([8, 9, 13, 15].includes(colNumber)) {
         cell.alignment = { vertical: 'middle', horizontal: 'center' };
-      } else if ([13, 14, 15, 16].includes(colNumber)) {
+      } else if ([10, 11, 12, 14].includes(colNumber)) {
         cell.alignment = { vertical: 'middle', horizontal: 'right' };
         cell.numFmt = '#,##0.00';
-      } else if (colNumber === 17) {
-        cell.alignment = { vertical: 'middle', horizontal: 'right' };
-        cell.numFmt = '0.00%';
-        if (ng > 0) {
-          cell.font = { name: 'Tahoma', size: 10, color: { argb: 'FFDC2626' }, bold: true };
-        }
       } else {
         cell.alignment = { vertical: 'middle', horizontal: 'left' };
       }
@@ -224,12 +661,10 @@ function buildAccountingFoilSheet(
     rowIndex++;
   });
 
-  // Summary Row at the bottom
-  if (records.length > 0) {
-    const startRow = 5;
-    const endRow = rowIndex - 1;
+  if (groups.length > 0) {
+    const lastDataRow = rowIndex - 1;
     const totalRow = ws.addRow([
-      'รวมทั้งสิ้น',
+      `รวมการผลิตประจำเดือนทั้งหมด (${groups.length} ลูก / ${totalUsageRows} รายการ)`,
       '',
       '',
       '',
@@ -238,35 +673,29 @@ function buildAccountingFoilSheet(
       '',
       '',
       '',
-      '',
-      '',
-      '',
-      { formula: `SUM(M${startRow}:M${endRow})` },
-      { formula: `SUM(N${startRow}:N${endRow})` },
-      { formula: `SUM(O${startRow}:O${endRow})` },
+      { formula: `SUBTOTAL(9,J${firstDataRow}:J${lastDataRow})` },
+      { formula: `SUBTOTAL(9,K${firstDataRow}:K${lastDataRow})` },
+      { formula: `SUBTOTAL(9,L${firstDataRow}:L${lastDataRow})` },
       '-',
-      { formula: `IF(M${rowIndex}>0, N${rowIndex}/M${rowIndex}, 0)` },
+      '-',
       '',
-      ''
+      '',
     ]);
 
-    ws.mergeCells(`A${rowIndex}:L${rowIndex}`);
+    ws.mergeCells(`A${rowIndex}:I${rowIndex}`);
     totalRow.height = 26;
     totalRow.eachCell((cell, colNumber) => {
       cell.fill = {
         type: 'pattern',
         pattern: 'solid',
-        fgColor: { argb: `FF${STYLES.totalRowBg}` }
+        fgColor: { argb: `FF${STYLES.totalRowBg}` },
       };
       cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF92400E' } };
       applyCellBorder(cell, 'medium');
 
-      if ([13, 14, 15].includes(colNumber)) {
+      if ([10, 11, 12].includes(colNumber)) {
         cell.alignment = { vertical: 'middle', horizontal: 'right' };
         cell.numFmt = '#,##0.00';
-      } else if (colNumber === 17) {
-        cell.alignment = { vertical: 'middle', horizontal: 'right' };
-        cell.numFmt = '0.00%';
       } else if (colNumber === 1) {
         cell.alignment = { vertical: 'middle', horizontal: 'center' };
       }
@@ -277,264 +706,96 @@ function buildAccountingFoilSheet(
 }
 
 /**
- * สร้างชีทสำหรับฝ่ายบัญชี: ประวัติการตัดแซนวิช (PU Sandwich)
+ * สร้างชีท "การผลิตประจำเดือน (แซนวิช)" เรียงตาม สีคอล์ย > ความหนา > เบอร์คอล์ย > วันที่ผลิต
  */
-function buildAccountingSandwichSheet(
+function buildMonthlyProductionSandwichSheet(
   workbook: ExcelJS.Workbook,
   records: PuSandwichCutRecord[],
   dateRangeText: string
 ) {
-  const ws = workbook.addWorksheet('บัญชี - งานแซนวิช', {
-    views: [{ state: 'frozen', ySplit: 5 }],
+  const sorted = [...records].sort((a, b) => {
+    const colorCmp = String(a.coilColor || '').localeCompare(String(b.coilColor || ''), 'th');
+    if (colorCmp !== 0) return colorCmp;
+    const thickCmp = String(a.thickness || '').localeCompare(String(b.thickness || ''), undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    });
+    if (thickCmp !== 0) return thickCmp;
+    const coilCmp = String(a.coilNumber || '').localeCompare(String(b.coilNumber || ''), undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    });
+    if (coilCmp !== 0) return coilCmp;
+    return String(a.productionDate || '').localeCompare(String(b.productionDate || ''));
   });
 
-  // Title Block
-  ws.mergeCells('A1:O1');
+  const ws = workbook.addWorksheet('การผลิตประจำเดือน (แซนวิช)', {
+    views: [{ state: 'frozen', ySplit: 4 }],
+  });
+
+  ws.mergeCells('A1:L1');
   const titleCell = ws.getCell('A1');
-  titleCell.value = 'หลังคาเย็นสยาม ร่มเกล้า — รายงานสรุปการผลิตและใช้วัตถุดิบ PU Sandwich (สำหรับฝ่ายบัญชี)';
+  titleCell.value = 'หลังคาเย็นสยาม ร่มเกล้า — รายงานการผลิตประจำเดือน PU Sandwich';
   titleCell.font = { name: 'Tahoma', size: 14, bold: true, color: { argb: 'FF065F46' } };
   titleCell.alignment = { vertical: 'middle', horizontal: 'left' };
   ws.getRow(1).height = 28;
 
-  ws.mergeCells('A2:O2');
+  ws.mergeCells('A2:L2');
   const subTitleCell = ws.getCell('A2');
-  subTitleCell.value = `ช่วงเวลาที่เลือก: ${dateRangeText} | วันที่ออกรายงาน: ${todayLocalISO()} | จำนวนทั้งหมด: ${records.length} รายการ`;
+  subTitleCell.value = `ช่วงเวลา: ${dateRangeText} | วันที่ออกรายงาน: ${todayLocalISO()} | จำนวน: ${sorted.length} รายการ`;
   subTitleCell.font = { name: 'Tahoma', size: 10, italic: true, color: { argb: 'FF64748B' } };
   ws.getRow(2).height = 20;
 
-  ws.addRow([]); // Blank line
+  ws.addRow([]);
 
   const headers = [
     'ลำดับ',
-    'วันที่ผลิต',
-    'เลขที่ SO',
-    'เบอร์คอล์ย',
     'สีคอล์ย',
     'ความหนา (มม.)',
-    'แหล่งเหล็ก',
-    'น้ำหนักก่อนใช้ (กก.)',
-    'น้ำหนักหลังใช้ (กก.)',
-    'น้ำหนักที่ใช้จริง (กก.)',
-    'ความยาว SO (ม.)',
-    'NG เสีย (กก.)',
+    'เบอร์คอล์ย',
+    'เลขที่ SO / งาน',
+    'วันที่ผลิต / เบิกใช้',
+    'ความยาวตาม SO (ม.)',
     'NG เสีย (ม.)',
+    'น้ำหนักใช้จริง (กก.)',
+    'NG เสีย (กก.)',
     'ผู้บันทึก',
-    'หมายเหตุ'
+    'หมายเหตุ',
   ];
 
   const headerRow = ws.addRow(headers);
   styleHeaderRow(headerRow, STYLES.headerBgEmerald);
 
   let rowIndex = 5;
-  records.forEach((rec, idx) => {
-    const origin = rec.steelOrigin === 'อื่นๆ' ? (rec.customSteelOrigin || 'อื่นๆ') : rec.steelOrigin;
-    const wUsed = Number(rec.weightUsed ?? ((Number(rec.weightBefore || 0)) - (Number(rec.weightAfter || 0))));
+  sorted.forEach((rec, idx) => {
+    const wUsed = Number(rec.weightUsed ?? Number(rec.weightBefore || 0) - Number(rec.weightAfter || 0));
+    const soText = String(rec.soNumber || '').trim() || 'ไม่มี SO';
 
     const row = ws.addRow([
       idx + 1,
-      rec.productionDate || '-',
-      rec.soNumber || '-',
-      rec.coilNumber || '-',
       rec.coilColor || '-',
       rec.thickness || '-',
-      origin || '-',
-      Number(rec.weightBefore || 0),
-      Number(rec.weightAfter || 0),
-      wUsed,
+      rec.coilNumber || '-',
+      soText,
+      String(rec.productionDate || rec.createdAt || '').slice(0, 10) || '-',
       Number(rec.soLengthMeters || 0),
-      Number(rec.ngKg || 0),
       Number(rec.ngMeters || 0),
+      wUsed,
+      Number(rec.ngKg || 0),
       rec.recordedBy || '-',
-      rec.notes || '-'
+      rec.notes || '-',
     ]);
 
     row.height = 22;
-
     row.eachCell((cell, colNumber) => {
       applyCellBorder(cell);
       cell.font = { name: 'Tahoma', size: 10 };
-
-      if (idx % 2 === 1) {
-        cell.fill = {
-          type: 'pattern',
-          pattern: 'solid',
-          fgColor: { argb: `FF${STYLES.zebraRowBg}` }
-        };
-      }
-
-      if ([1, 2, 3, 4, 5, 6, 7, 14].includes(colNumber)) {
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
-      } else if ([8, 9, 10, 11, 12, 13].includes(colNumber)) {
-        cell.alignment = { vertical: 'middle', horizontal: 'right' };
-        cell.numFmt = '#,##0.00';
-      } else {
-        cell.alignment = { vertical: 'middle', horizontal: 'left' };
-      }
-    });
-
-    rowIndex++;
-  });
-
-  // Summary Row
-  if (records.length > 0) {
-    const startRow = 5;
-    const endRow = rowIndex - 1;
-    const totalRow = ws.addRow([
-      'รวมทั้งสิ้น',
-      '',
-      '',
-      '',
-      '',
-      '',
-      '',
-      { formula: `SUM(H${startRow}:H${endRow})` },
-      { formula: `SUM(I${startRow}:I${endRow})` },
-      { formula: `SUM(J${startRow}:J${endRow})` },
-      { formula: `SUM(K${startRow}:K${endRow})` },
-      { formula: `SUM(L${startRow}:L${endRow})` },
-      { formula: `SUM(M${startRow}:M${endRow})` },
-      '',
-      ''
-    ]);
-
-    ws.mergeCells(`A${rowIndex}:G${rowIndex}`);
-    totalRow.height = 26;
-    totalRow.eachCell((cell, colNumber) => {
       cell.fill = {
         type: 'pattern',
         pattern: 'solid',
-        fgColor: { argb: `FF${STYLES.totalRowBg}` }
+        fgColor: { argb: idx % 2 === 1 ? `FF${STYLES.zebraRowBg}` : 'FFFFFFFF' },
       };
-      cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF065F46' } };
-      applyCellBorder(cell, 'medium');
-
-      if ([8, 9, 10, 11, 12, 13].includes(colNumber)) {
-        cell.alignment = { vertical: 'middle', horizontal: 'right' };
-        cell.numFmt = '#,##0.00';
-      } else if (colNumber === 1) {
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
-      }
-    });
-  }
-
-  autoFitColumns(ws);
-}
-
-/**
- * สร้างชีทสำหรับฝ่ายจัดซื้อ: สต๊อกคงเหลือปัจจุบัน และการแจ้งเตือนสั่งซื้อ
- */
-function buildPurchasingInventorySheet(
-  workbook: ExcelJS.Workbook,
-  rolls: FoilRoll[]
-) {
-  const ws = workbook.addWorksheet('จัดซื้อ - สต๊อกคงเหลือฟอยล์', {
-    views: [{ state: 'frozen', ySplit: 5 }],
-  });
-
-  // Title Block
-  ws.mergeCells('A1:N1');
-  const titleCell = ws.getCell('A1');
-  titleCell.value = 'หลังคาเย็นสยาม ร่มเกล้า — รายงานสต๊อกคงเหลือและจุดสั่งซื้อวัตถุดิบฟอยล์ (สำหรับฝ่ายจัดซื้อ)';
-  titleCell.font = { name: 'Tahoma', size: 14, bold: true, color: { argb: 'FF1E40AF' } };
-  titleCell.alignment = { vertical: 'middle', horizontal: 'left' };
-  ws.getRow(1).height = 28;
-
-  const activeRolls = rolls.filter(r => r.status === 'active' && !r.isZeroedOut && Number(r.remainingMeters) > 0);
-  const depletedRolls = rolls.filter(r => r.status === 'depleted' || r.isZeroedOut || Number(r.remainingMeters) <= 0);
-  const lowStockRolls = activeRolls.filter(r => Number(r.remainingMeters) <= 100);
-
-  ws.mergeCells('A2:N2');
-  const subTitleCell = ws.getCell('A2');
-  subTitleCell.value = `วันที่ตรวจนับ: ${todayLocalISO()} | ม้วนพร้อมใช้: ${activeRolls.length} ม้วน | แจ้งเตือนเหลือน้อย (<=100ม.): ${lowStockRolls.length} ม้วน | ม้วนหมดแล้ว: ${depletedRolls.length} ม้วน`;
-  subTitleCell.font = { name: 'Tahoma', size: 10, italic: true, color: { argb: 'FF64748B' } };
-  ws.getRow(2).height = 20;
-
-  ws.addRow([]); // Blank line
-
-  const headers = [
-    'ลำดับ',
-    'ล็อต (Lot)',
-    'เบอร์ม้วน',
-    'หน้ากว้าง (มม.)',
-    'สเปกลอน',
-    'ลายท้อง',
-    'เมตรลูกเต็ม (ม.)',
-    'เมตรคงเหลือ (ม.)',
-    'ใช้ไปแล้ว (ม.)',
-    'เศษเสียสะสม (ม.)',
-    'สถานะสต๊อก',
-    'แจ้งเตือนจัดซื้อ',
-    'วันที่รับเข้า',
-    'หมายเหตุ'
-  ];
-
-  const headerRow = ws.addRow(headers);
-  styleHeaderRow(headerRow, STYLES.headerBgBlue);
-
-  let rowIndex = 5;
-  rolls.forEach((roll, idx) => {
-    const spec = WIDTH_SPECIFICATIONS[roll.width] || '-';
-    const rem = Number(roll.remainingMeters || 0);
-    const tot = Number(roll.totalMeters || 0);
-    const isDepleted = roll.status === 'depleted' || roll.isZeroedOut || rem <= 0;
-    const isLow = !isDepleted && rem <= 100;
-
-    let statusText = 'พร้อมใช้งาน';
-    let alertText = 'ปกติ';
-    if (isDepleted) {
-      statusText = 'หมดแล้ว';
-      alertText = 'ม้วนหมด';
-    } else if (isLow) {
-      statusText = 'เหลือน้อย (เร่งด่วน)';
-      alertText = 'ควรสั่งซื้อเพิ่ม';
-    }
-
-    const row = ws.addRow([
-      idx + 1,
-      roll.lotNumber || '-',
-      roll.rollNumber || '-',
-      roll.width || '-',
-      spec,
-      roll.pattern || '-',
-      tot,
-      rem,
-      Number(roll.usedMeters || 0),
-      Number(roll.ngMeters || 0),
-      statusText,
-      alertText,
-      roll.dateReceived || '-',
-      roll.notes || '-'
-    ]);
-
-    row.height = 22;
-
-    row.eachCell((cell, colNumber) => {
-      applyCellBorder(cell);
-      cell.font = { name: 'Tahoma', size: 10 };
-
-      // Highlight low stock or depleted
-      if (isLow) {
-        cell.fill = {
-          type: 'pattern',
-          pattern: 'solid',
-          fgColor: { argb: 'FFFEF3C7' } // Light yellow alert
-        };
-      } else if (isDepleted) {
-        cell.fill = {
-          type: 'pattern',
-          pattern: 'solid',
-          fgColor: { argb: 'FFF1F5F9' } // Light gray
-        };
-        cell.font = { name: 'Tahoma', size: 10, color: { argb: 'FF94A3B8' } };
-      } else if (idx % 2 === 1) {
-        cell.fill = {
-          type: 'pattern',
-          pattern: 'solid',
-          fgColor: { argb: `FF${STYLES.zebraRowBg}` }
-        };
-      }
-
-      if ([1, 2, 3, 4, 5, 6, 11, 12, 13].includes(colNumber)) {
+      if ([1, 2, 3, 4, 5, 6, 11].includes(colNumber)) {
         cell.alignment = { vertical: 'middle', horizontal: 'center' };
       } else if ([7, 8, 9, 10].includes(colNumber)) {
         cell.alignment = { vertical: 'middle', horizontal: 'right' };
@@ -542,21 +803,15 @@ function buildPurchasingInventorySheet(
       } else {
         cell.alignment = { vertical: 'middle', horizontal: 'left' };
       }
-
-      if (colNumber === 12 && isLow) {
-        cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FFDC2626' } };
-      }
     });
-
     rowIndex++;
   });
 
-  // Summary Row
-  if (rolls.length > 0) {
+  if (sorted.length > 0) {
     const startRow = 5;
     const endRow = rowIndex - 1;
     const totalRow = ws.addRow([
-      'รวมยอดคงคลังทั้งหมด',
+      `รวมทั้งหมด (${sorted.length} รายการ)`,
       '',
       '',
       '',
@@ -568,21 +823,17 @@ function buildPurchasingInventorySheet(
       { formula: `SUM(J${startRow}:J${endRow})` },
       '',
       '',
-      '',
-      ''
     ]);
-
     ws.mergeCells(`A${rowIndex}:F${rowIndex}`);
     totalRow.height = 26;
     totalRow.eachCell((cell, colNumber) => {
       cell.fill = {
         type: 'pattern',
         pattern: 'solid',
-        fgColor: { argb: `FF${STYLES.totalRowBg}` }
+        fgColor: { argb: `FF${STYLES.totalRowBg}` },
       };
-      cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF1E40AF' } };
+      cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF065F46' } };
       applyCellBorder(cell, 'medium');
-
       if ([7, 8, 9, 10].includes(colNumber)) {
         cell.alignment = { vertical: 'middle', horizontal: 'right' };
         cell.numFmt = '#,##0.00';
@@ -595,221 +846,320 @@ function buildPurchasingInventorySheet(
   autoFitColumns(ws);
 }
 
+export interface UnusedStockItem {
+  rollId: string;
+  width: number;
+  spec: string;
+  pattern: string;
+  lotNumber: string;
+  rollNumber: string;
+  dateReceived: string;
+  totalMeters: number;
+  remainingMeters: number;
+  usedPriorMeters: number;
+  usageStatusLabel: string;
+  stockHealthLabel: string;
+  notes: string;
+}
+
 /**
- * สร้างชีทสำหรับฝ่ายจัดซื้อ: สรุปความต้องการสต๊อกแยกตามหน้ากว้างและลาย (Purchasing Breakdown Matrix)
+ * คัดกรองรายการสต๊อกฟอยล์ที่ยังมีคงเหลือในคลัง แต่ "ไม่มีการเบิกใช้" ในช่วงเวลาที่เลือก
+ * เรียงลำดับตาม หน้ากว้าง (น้อย->มาก) -> ท้อง (ขาว, ดำ, ไม้อ่อน, ไม้เข้ม, เทา, กลีบบัว) -> ล็อต -> เบอร์
  */
-function buildPurchasingBreakdownSheet(
+export function buildUnusedStockItems(
+  rolls: FoilRoll[],
+  filteredRecords: StockCutRecord[],
+  options?: {
+    endDate?: string;
+    allRecords?: StockCutRecord[];
+  }
+): UnusedStockItem[] {
+  const validInPeriod = filterValidMonthlyRecords(filteredRecords);
+  const validAll = filterValidMonthlyRecords(options?.allRecords ?? filteredRecords);
+  const endDate = options?.endDate ? options.endDate.slice(0, 10) : '';
+
+  const usedInPeriodIds = new Set<string>();
+  const usedInPeriodMeta = new Set<string>();
+  validInPeriod.forEach((rec) => {
+    if (rec.foilId) {
+      usedInPeriodIds.add(rec.foilId);
+    } else {
+      const p = resolveStandardPattern(rec.pattern || '') ?? (normalizePattern(rec.pattern || '') || '-');
+      usedInPeriodMeta.add(
+        `${Number(rec.width) || 0}|${p}|${String(rec.lotNumber || '').trim()}|${String(rec.rollNumber || '').trim()}`
+      );
+    }
+  });
+
+  const allEverIds = new Set<string>();
+  const allEverMeta = new Set<string>();
+  validAll.forEach((rec) => {
+    if (rec.foilId) {
+      allEverIds.add(rec.foilId);
+    } else {
+      const p = resolveStandardPattern(rec.pattern || '') ?? (normalizePattern(rec.pattern || '') || '-');
+      allEverMeta.add(
+        `${Number(rec.width) || 0}|${p}|${String(rec.lotNumber || '').trim()}|${String(rec.rollNumber || '').trim()}`
+      );
+    }
+  });
+
+  const activeUnusedRolls = rolls.filter((roll) => {
+    const rem = Number(roll.remainingMeters || 0);
+    if (roll.status === 'depleted' || roll.isZeroedOut || rem <= 0) {
+      return false;
+    }
+    if (endDate && roll.dateReceived) {
+      const recDate = String(roll.dateReceived).slice(0, 10);
+      if (recDate && recDate > endDate) {
+        return false;
+      }
+    }
+    if (usedInPeriodIds.has(roll.id)) {
+      return false;
+    }
+    const p = resolveStandardPattern(roll.pattern || '') ?? (normalizePattern(roll.pattern || '') || '-');
+    const metaKey = `${Number(roll.width) || 0}|${p}|${String(roll.lotNumber || '').trim()}|${String(roll.rollNumber || '').trim()}`;
+    if (usedInPeriodMeta.has(metaKey)) {
+      return false;
+    }
+    return true;
+  });
+
+  const items: UnusedStockItem[] = activeUnusedRolls.map((roll) => {
+    const width = Number(roll.width) || 0;
+    const pattern = normalizePattern(roll.pattern || '') || '-';
+    const lotNumber = String(roll.lotNumber || '').trim() || '-';
+    const rollNumber = String(roll.rollNumber || '').trim() || '-';
+    const totalMeters = Number(roll.totalMeters || 0);
+    const remainingMeters = Number(roll.remainingMeters || 0);
+    const usedPriorMeters = round2(Math.max(0, totalMeters - remainingMeters));
+
+    const pNorm = resolveStandardPattern(roll.pattern || '') ?? pattern;
+    const metaKey = `${width}|${pNorm}|${lotNumber}|${rollNumber}`;
+    const hasEverCut =
+      allEverIds.has(roll.id) || allEverMeta.has(metaKey) || usedPriorMeters > 0.01;
+
+    const usageStatusLabel = hasEverCut
+      ? 'ไม่มีการเบิกใช้ในช่วงนี้'
+      : 'ยังไม่เคยเบิกใช้ (ม้วนเต็ม)';
+
+    const stockHealthLabel =
+      remainingMeters <= 50
+        ? 'เหลือน้อยมาก (<=50 ม.)'
+        : remainingMeters <= 200
+        ? 'เหลือน้อย (<=200 ม.)'
+        : 'พร้อมใช้';
+
+    return {
+      rollId: roll.id,
+      width,
+      spec: WIDTH_SPECIFICATIONS[width] || '-',
+      pattern,
+      lotNumber,
+      rollNumber,
+      dateReceived: String(roll.dateReceived || '-').slice(0, 10) || '-',
+      totalMeters,
+      remainingMeters,
+      usedPriorMeters,
+      usageStatusLabel,
+      stockHealthLabel,
+      notes: String(roll.notes || '-').trim() || '-',
+    };
+  });
+
+  items.sort(compareWidthPatternLotRoll);
+  return items;
+}
+
+/**
+ * สร้างชีท "สต็อกไม่มีการเบิกใช้"
+ * เรียงจาก หน้ากว้าง (น้อย->มาก) -> ท้อง (ขาว, ดำ, ไม้อ่อน, ไม้เข้ม, เทา, กลีบบัว) -> ล็อต -> เบอร์
+ */
+export function buildUnusedStockSheet(
   workbook: ExcelJS.Workbook,
   rolls: FoilRoll[],
-  records: StockCutRecord[]
+  filteredRecords: StockCutRecord[],
+  dateRangeText: string,
+  options?: {
+    endDate?: string;
+    allRecords?: StockCutRecord[];
+  }
 ) {
-  const ws = workbook.addWorksheet('จัดซื้อ - สรุปตามหน้ากว้าง&ลาย', {
+  const items = buildUnusedStockItems(rolls, filteredRecords, options);
+
+  const ws = workbook.addWorksheet('สต็อกไม่มีการเบิกใช้', {
     views: [{ state: 'frozen', ySplit: 4 }],
   });
 
-  // Title Block
-  ws.mergeCells('A1:G1');
+  ws.mergeCells('A1:M1');
   const titleCell = ws.getCell('A1');
-  titleCell.value = 'ตารางวิเคราะห์สต๊อกแยกตามหน้ากว้างและลายท้อง (สำหรับการวางแผนสั่งซื้อ)';
-  titleCell.font = { name: 'Tahoma', size: 13, bold: true, color: { argb: 'FF1E293B' } };
+  titleCell.value =
+    'หลังคาเย็นสยาม ร่มเกล้า — รายงานสต็อกไม่มีการเบิกใช้ (เรียงหน้ากว้างน้อย-มาก > ขาว ดำ ไม้อ่อน ไม้เข้ม เทา กลีบบัว)';
+  titleCell.font = { name: 'Tahoma', size: 14, bold: true, color: { argb: 'FF1E40AF' } };
   titleCell.alignment = { vertical: 'middle', horizontal: 'left' };
-  ws.getRow(1).height = 26;
+  ws.getRow(1).height = 28;
 
-  ws.addRow([]); // Blank line
-
-  // Section 1: สรุปตามหน้ากว้าง (Width Analysis)
-  const widthHeader = ws.addRow(['หน้ากว้าง (มม.)', 'สเปกลอน', 'จำนวนม้วนพร้อมใช้', 'เมตรคงเหลือรวม (ม.)', 'ยอดตัดใช้สะสม (ม.)', 'ยอดเสียสะสม (ม.)', 'สถานะการสั่งซื้อ']);
-  styleHeaderRow(widthHeader, STYLES.headerBgNavy);
-
-  const widths: number[] = [830, 850, 880, 900];
-  widths.forEach(w => {
-    const matchingRolls = rolls.filter(r => Number(r.width) === w && r.status === 'active' && !r.isZeroedOut && Number(r.remainingMeters) > 0);
-    const totalRemaining = matchingRolls.reduce((acc, r) => acc + Number(r.remainingMeters || 0), 0);
-    const matchingRecords = countableRecords(records).filter(rec => Number(rec.width) === w);
-    const totalUsed = matchingRecords.reduce((acc, r) => acc + Number(r.usedMeters || 0), 0);
-    const totalNg = matchingRecords.reduce((acc, r) => acc + Number(r.ngMeters || 0), 0);
-    const spec = WIDTH_SPECIFICATIONS[w] || '-';
-
-    let orderStatus = 'เพียงพอ';
-    if (matchingRolls.length === 0 || totalRemaining < 500) {
-      orderStatus = '⚠️ วิกฤต - ต้องสั่งซื้อด่วน';
-    } else if (totalRemaining < 1500) {
-      orderStatus = '⚡ ต่ำกว่าเกณฑ์ - เตรียมสั่งซื้อ';
-    }
-
-    const row = ws.addRow([
-      w,
-      spec,
-      matchingRolls.length,
-      totalRemaining,
-      totalUsed,
-      totalNg,
-      orderStatus
-    ]);
-
-    row.height = 22;
-    row.eachCell((cell, colNumber) => {
-      applyCellBorder(cell);
-      cell.font = { name: 'Tahoma', size: 10 };
-      if ([1, 2, 3, 7].includes(colNumber)) {
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
-      } else {
-        cell.alignment = { vertical: 'middle', horizontal: 'right' };
-        cell.numFmt = '#,##0.00';
-      }
-
-      if (colNumber === 7 && orderStatus.includes('วิกฤต')) {
-        cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FFDC2626' } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
-      }
-    });
-  });
-
-  ws.addRow([]); // Blank line
-  ws.addRow([]); // Blank line
-
-  // Section 2: สรุปตามลายท้อง (Pattern Analysis)
-  const patternHeader = ws.addRow(['ลายท้องฟอยล์', 'จำนวนม้วนพร้อมใช้', 'เมตรคงเหลือรวม (ม.)', 'ม้วนเหลือน้อย (<=100ม.)', 'สถานะการสั่งซื้อ', '', '']);
-  ws.mergeCells(`A${ws.lastRow!.number}:G${ws.lastRow!.number}`);
-  patternHeader.getCell(1).value = 'สรุปสต๊อกแยกตามลายท้อง (Foil Pattern Breakdown)';
-  patternHeader.getCell(1).font = { name: 'Tahoma', size: 12, bold: true, color: { argb: 'FF1E293B' } };
-  patternHeader.height = 24;
-
-  const patternSubHeader = ws.addRow(['ลายท้องฟอยล์', 'จำนวนม้วนพร้อมใช้', 'เมตรคงเหลือรวม (ม.)', 'ม้วนเหลือน้อย (<=100ม.)', 'สถานะการสั่งซื้อ', '', '']);
-  styleHeaderRow(patternSubHeader, STYLES.headerBgBlue);
-
-  // Group patterns
-  const patterns = Array.from(new Set(rolls.map(r => r.pattern || 'ไม่ระบุ')));
-  patterns.forEach(pat => {
-    const matchingRolls = rolls.filter(r => (r.pattern || 'ไม่ระบุ') === pat && r.status === 'active' && !r.isZeroedOut && Number(r.remainingMeters) > 0);
-    const totalRemaining = matchingRolls.reduce((acc, r) => acc + Number(r.remainingMeters || 0), 0);
-    const lowCount = matchingRolls.filter(r => Number(r.remainingMeters) <= 100).length;
-
-    let patStatus = 'ปกติ';
-    if (matchingRolls.length === 0) {
-      patStatus = '⚠️ ขาดสต๊อก';
-    } else if (totalRemaining < 300) {
-      patStatus = '⚡ เหลือน้อย';
-    }
-
-    const row = ws.addRow([
-      pat,
-      matchingRolls.length,
-      totalRemaining,
-      lowCount,
-      patStatus,
-      '',
-      ''
-    ]);
-
-    row.height = 22;
-    row.eachCell((cell, colNumber) => {
-      applyCellBorder(cell);
-      cell.font = { name: 'Tahoma', size: 10 };
-      if ([1, 2, 4, 5].includes(colNumber)) {
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
-      } else {
-        cell.alignment = { vertical: 'middle', horizontal: 'right' };
-        cell.numFmt = '#,##0.00';
-      }
-
-      if (colNumber === 5 && patStatus.includes('ขาด')) {
-        cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FFDC2626' } };
-      }
-    });
-  });
-
-  autoFitColumns(ws);
-}
-
-/**
- * สร้างชีทสรุปภาพรวมผู้บริหารและการผลิต (Executive Summary)
- */
-function buildExecutiveSummarySheet(
-  workbook: ExcelJS.Workbook,
-  rolls: FoilRoll[],
-  records: StockCutRecord[],
-  puRecords: PuSandwichCutRecord[],
-  dateRangeText: string
-) {
-  const ws = workbook.addWorksheet('สรุปภาพรวมผู้บริหาร', {
-    views: [{ showGridLines: true }],
-  });
-
-  // Header Title
-  ws.mergeCells('A1:F1');
-  const title = ws.getCell('A1');
-  title.value = 'หลังคาเย็นสยาม ร่มเกล้า — รายงานสรุปภาพรวมฝ่ายผลิตและคลังสินค้า';
-  title.font = { name: 'Tahoma', size: 15, bold: true, color: { argb: 'FF1E293B' } };
-  title.alignment = { vertical: 'middle', horizontal: 'left' };
-  ws.getRow(1).height = 32;
-
-  ws.mergeCells('A2:F2');
-  const subtitle = ws.getCell('A2');
-  subtitle.value = `ช่วงเวลาที่วิเคราะห์: ${dateRangeText} | รายงานสร้างเมื่อ: ${new Date().toLocaleString('th-TH')}`;
-  subtitle.font = { name: 'Tahoma', size: 10, italic: true, color: { argb: 'FF64748B' } };
+  ws.mergeCells('A2:M2');
+  const subTitleCell = ws.getCell('A2');
+  subTitleCell.value = `ช่วงเวลาตรวจสอบ: ${dateRangeText} | วันที่ออกรายงาน: ${todayLocalISO()} | พบสต๊อกไม่มีการเบิกใช้ ${items.length} ลูก`;
+  subTitleCell.font = { name: 'Tahoma', size: 10, italic: true, color: { argb: 'FF64748B' } };
   ws.getRow(2).height = 20;
 
-  ws.addRow([]); // Blank
+  ws.addRow([]); // Blank line
 
-  // Section 1: KPI Summary Cards (Simulated via Cells)
-  // นับเฉพาะรายการตัดจริง — ตัดใบจอง/ใบยกเลิกออก
-  const countableFoil = countableRecords(records);
-  const totalFoilUsed = countableFoil.reduce((sum, r) => sum + Number(r.usedMeters || 0), 0);
-  const totalFoilNg = countableFoil.reduce((sum, r) => sum + Number(r.ngMeters || 0), 0);
-  const overallNgRate = totalFoilUsed > 0 ? (totalFoilNg / totalFoilUsed) * 100 : 0;
-  const activeRolls = rolls.filter(r => r.status === 'active' && !r.isZeroedOut && Number(r.remainingMeters) > 0);
-  const totalInventoryRemaining = activeRolls.reduce((sum, r) => sum + Number(r.remainingMeters || 0), 0);
-
-  const totalSandwichSteelUsed = puRecords.reduce((sum, r) => sum + Number(r.weightUsed || 0), 0);
-  const totalSandwichLength = puRecords.reduce((sum, r) => sum + Number(r.soLengthMeters || 0), 0);
-
-  const kpiData = [
-    ['ตัวชี้วัดหลัก (Key Metric)', 'ค่าตัวเลข', 'หน่วย', 'หมายเหตุ'],
-    ['ยอดตัดใช้ฟอยล์ทั้งหมด (ช่วงที่เลือก)', formatMeters(totalFoilUsed), 'เมตร', `จากทั้งหมด ${countableFoil.length} รายการตัด`],
-    ['ยอดเศษเสียสะสม (NG) ฟอยล์', formatMeters(totalFoilNg), 'เมตร', `คิดเป็นของเสีย ${overallNgRate.toFixed(2)}%`],
-    ['อัตราการสูญเสียของเสีย NG เฉลี่ย', overallNgRate.toFixed(2) + '%', '%', overallNgRate <= 3 ? 'อยู่ในเกณฑ์ดีเยี่ยม (<= 3%)' : 'ควรตรวจสอบเครื่องจักรหรือคนตัด'],
-    ['สต๊อกฟอยล์คงเหลือในคลังปัจจุบัน', formatMeters(totalInventoryRemaining), 'เมตร', `พร้อมใช้งาน ${activeRolls.length} ม้วน`],
-    ['ปริมาณเหล็กคอยล์ใช้ผลิต PU Sandwich', formatMeters(totalSandwichSteelUsed), 'กก.', `จากทั้งหมด ${puRecords.length} ใบสั่งตัด`],
-    ['ความยาวแผ่นแซนวิชที่ผลิตได้', formatMeters(totalSandwichLength), 'เมตร', 'ความยาวรวมตามใบสั่งผลิต SO'],
+  const headers = [
+    'ลำดับ',
+    'หน้ากว้าง (มม.)',
+    'สเปกลอน',
+    'ลายท้อง',
+    'ล็อต (Lot)',
+    'เบอร์ม้วน',
+    'วันที่รับเข้า',
+    'เมตรลูกเต็ม (ม.)',
+    'เมตรคงเหลือในสต๊อก (ม.)',
+    'ใช้ไปแล้วก่อนช่วงนี้ (ม.)',
+    'สถานะการเบิกใช้',
+    'สถานะสต๊อก',
+    'หมายเหตุ',
   ];
 
-  kpiData.forEach((row, i) => {
-    const wsRow = ws.addRow(row);
-    wsRow.height = 24;
-    if (i === 0) {
-      styleHeaderRow(wsRow, STYLES.headerBgAmber);
-    } else {
-      wsRow.eachCell((cell, colNumber) => {
-        applyCellBorder(cell);
-        cell.font = { name: 'Tahoma', size: 10, bold: colNumber === 1 };
-        if (colNumber === 2) {
-          cell.alignment = { vertical: 'middle', horizontal: 'right' };
-          cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF1E293B' } };
-        } else if (colNumber === 3) {
-          cell.alignment = { vertical: 'middle', horizontal: 'center' };
-        } else {
-          cell.alignment = { vertical: 'middle', horizontal: 'left' };
-        }
-      });
-    }
+  const headerRow = ws.addRow(headers);
+  styleHeaderRow(headerRow, STYLES.headerBgBlue);
+
+  let rowIndex = 5;
+  const firstDataRow = 5;
+
+  items.forEach((item, idx) => {
+    const isCriticalLow = item.remainingMeters <= 50;
+    const isLow = !isCriticalLow && item.remainingMeters <= 200;
+
+    const row = ws.addRow([
+      idx + 1,
+      item.width || '-',
+      item.spec,
+      item.pattern,
+      item.lotNumber,
+      item.rollNumber,
+      item.dateReceived,
+      item.totalMeters,
+      item.remainingMeters,
+      item.usedPriorMeters,
+      item.usageStatusLabel,
+      item.stockHealthLabel,
+      item.notes,
+    ]);
+
+    row.height = 22;
+    row.eachCell((cell, colNumber) => {
+      applyCellBorder(cell);
+      cell.font = { name: 'Tahoma', size: 10 };
+
+      if (isCriticalLow) {
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: idx % 2 === 1 ? 'FFFFF1F2' : 'FFFEE2E2' },
+        };
+      } else if (isLow) {
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: idx % 2 === 1 ? 'FFFFFBEB' : 'FFFEF3C7' },
+        };
+      } else {
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: idx % 2 === 1 ? `FF${STYLES.zebraRowBg}` : 'FFFFFFFF' },
+        };
+      }
+
+      if ([1, 2, 3, 4, 5, 6, 7, 11, 12].includes(colNumber)) {
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      } else if ([8, 9, 10].includes(colNumber)) {
+        cell.alignment = { vertical: 'middle', horizontal: 'right' };
+        cell.numFmt = '#,##0.00';
+      } else {
+        cell.alignment = { vertical: 'middle', horizontal: 'left' };
+      }
+
+      if ([2, 4, 5, 6].includes(colNumber)) {
+        cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF0F172A' } };
+      }
+      if (colNumber === 9) {
+        cell.font = {
+          name: 'Tahoma',
+          size: 10,
+          bold: true,
+          color: { argb: isCriticalLow ? 'FFDC2626' : isLow ? 'FFB45309' : 'FF065F46' },
+        };
+      }
+      if (colNumber === 11) {
+        cell.font = {
+          name: 'Tahoma',
+          size: 10,
+          bold: true,
+          color: {
+            argb: item.usageStatusLabel.includes('ยังไม่เคย') ? 'FF1E40AF' : 'FF475569',
+          },
+        };
+      }
+    });
+
+    rowIndex++;
   });
+
+  if (items.length > 0) {
+    const lastDataRow = rowIndex - 1;
+    const totalRow = ws.addRow([
+      `รวมสต็อกไม่มีการเบิกใช้ (${items.length} ลูก)`,
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      { formula: `SUBTOTAL(9,H${firstDataRow}:H${lastDataRow})` },
+      { formula: `SUBTOTAL(9,I${firstDataRow}:I${lastDataRow})` },
+      { formula: `SUBTOTAL(9,J${firstDataRow}:J${lastDataRow})` },
+      '',
+      '',
+      '',
+    ]);
+
+    ws.mergeCells(`A${rowIndex}:G${rowIndex}`);
+    totalRow.height = 26;
+    totalRow.eachCell((cell, colNumber) => {
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: `FF${STYLES.totalRowBg}` },
+      };
+      cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF1E40AF' } };
+      applyCellBorder(cell, 'medium');
+
+      if ([8, 9, 10].includes(colNumber)) {
+        cell.alignment = { vertical: 'middle', horizontal: 'right' };
+        cell.numFmt = '#,##0.00';
+      } else if (colNumber === 1) {
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      }
+    });
+  }
 
   autoFitColumns(ws);
 }
 
-/**
- * Main export function - generates and downloads the professional Excel report
- */
-export async function generateAndDownloadExcelReport(options: {
+export function buildExcelWorkbook(options: {
   reportType: ExportReportType;
-  materialFilter: ExportMaterialFilter;
+  materialFilter?: ExportMaterialFilter;
   dateRange: DateFilterRange;
   rolls: FoilRoll[];
   records: StockCutRecord[];
   puRecords: PuSandwichCutRecord[];
-}): Promise<string> {
-  const { reportType, materialFilter, dateRange, rolls, records, puRecords } = options;
+}): { workbook: ExcelJS.Workbook; filename: string } {
+  const { reportType, materialFilter = 'all', dateRange, rolls, records, puRecords } = options;
 
   // Filter records by date
   const filteredFoilRecords = filterRecordsByDate(records, dateRange.startDate, dateRange.endDate);
@@ -830,39 +1180,69 @@ export async function generateAndDownloadExcelReport(options: {
     : 'ข้อมูลทั้งหมด (All Time)';
 
   // Build appropriate sheets according to options
-  if (reportType === 'accounting') {
-    // ฝ่ายบัญชี
+  if (reportType === 'monthly_production') {
+    // การผลิตประจำเดือน (เรียงหน้ากว้างน้อย->มาก, ท้อง ขาว->ดำ->ไม้อ่อน->ไม้เข้ม->เทา->กลีบบัว)
     if (materialFilter === 'all' || materialFilter === 'foil') {
-      buildAccountingFoilSheet(workbook, filteredFoilRecords, dateRangeText);
+      buildMonthlyProductionFoilSheet(workbook, rolls, filteredFoilRecords, dateRangeText, {
+        startDate: dateRange.startDate,
+        allRecords: records,
+      });
     }
     if (materialFilter === 'all' || materialFilter === 'sandwich') {
-      buildAccountingSandwichSheet(workbook, filteredPuRecords, dateRangeText);
+      buildMonthlyProductionSandwichSheet(workbook, filteredPuRecords, dateRangeText);
     }
-  } else if (reportType === 'purchasing') {
-    // ฝ่ายจัดซื้อ
-    buildPurchasingInventorySheet(workbook, rolls);
-    buildPurchasingBreakdownSheet(workbook, rolls, filteredFoilRecords);
+  } else if (reportType === 'pu_sandwich') {
+    // รายงานการผลิต PU Sandwich
+    buildMonthlyProductionSandwichSheet(workbook, filteredPuRecords, dateRangeText);
+  } else if (reportType === 'unused_stock') {
+    // สต็อกไม่มีการเบิกใช้
+    buildUnusedStockSheet(workbook, rolls, filteredFoilRecords, dateRangeText, {
+      endDate: dateRange.endDate,
+      allRecords: records,
+    });
   } else {
-    // ฉบับสมบูรณ์ All Master
-    buildExecutiveSummarySheet(workbook, rolls, filteredFoilRecords, filteredPuRecords, dateRangeText);
+    // ฉบับสมบูรณ์: สต็อกไม่มีการเบิกใช้ + การผลิตประจำเดือน
     if (materialFilter === 'all' || materialFilter === 'foil') {
-      buildAccountingFoilSheet(workbook, filteredFoilRecords, dateRangeText);
+      buildUnusedStockSheet(workbook, rolls, filteredFoilRecords, dateRangeText, {
+        endDate: dateRange.endDate,
+        allRecords: records,
+      });
+      buildMonthlyProductionFoilSheet(workbook, rolls, filteredFoilRecords, dateRangeText, {
+        startDate: dateRange.startDate,
+        allRecords: records,
+      });
     }
     if (materialFilter === 'all' || materialFilter === 'sandwich') {
-      buildAccountingSandwichSheet(workbook, filteredPuRecords, dateRangeText);
+      buildMonthlyProductionSandwichSheet(workbook, filteredPuRecords, dateRangeText);
     }
-    buildPurchasingInventorySheet(workbook, rolls);
-    buildPurchasingBreakdownSheet(workbook, rolls, filteredFoilRecords);
   }
 
   // Generate filename
   const dateSuffix = todayLocalISO();
-  let filename = `รายงานสต๊อกและการผลิต_${dateSuffix}.xlsx`;
-  if (reportType === 'accounting') {
-    filename = `รายงานฝ่ายบัญชี_เบิกใช้วัตถุดิบ_${dateSuffix}.xlsx`;
-  } else if (reportType === 'purchasing') {
-    filename = `รายงานฝ่ายจัดซื้อ_สต๊อกคงเหลือ_${dateSuffix}.xlsx`;
+  let filename = `รายงานฉบับสมบูรณ์_สต็อกและผลิต_${dateSuffix}.xlsx`;
+  if (reportType === 'monthly_production') {
+    filename = `รายงานการผลิตประจำเดือน_${dateSuffix}.xlsx`;
+  } else if (reportType === 'pu_sandwich') {
+    filename = `รายงานการผลิต_PU_Sandwich_${dateSuffix}.xlsx`;
+  } else if (reportType === 'unused_stock') {
+    filename = `รายงานสต็อกไม่มีการเบิกใช้_${dateSuffix}.xlsx`;
   }
+
+  return { workbook, filename };
+}
+
+/**
+ * Main export function - generates and downloads the professional Excel report
+ */
+export async function generateAndDownloadExcelReport(options: {
+  reportType: ExportReportType;
+  materialFilter?: ExportMaterialFilter;
+  dateRange: DateFilterRange;
+  rolls: FoilRoll[];
+  records: StockCutRecord[];
+  puRecords: PuSandwichCutRecord[];
+}): Promise<string> {
+  const { workbook, filename } = buildExcelWorkbook(options);
 
   // Write buffer and trigger browser download
   const buffer = await workbook.xlsx.writeBuffer();

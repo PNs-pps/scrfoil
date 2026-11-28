@@ -17,6 +17,11 @@ import {
 } from 'lucide-react';
 import { formatMeters } from '../utils/formatters';
 import { signedTotalDeducted } from '../utils/cutDeduction';
+import {
+  buildMonthlyProductionRollGroups,
+  compareWidthPatternLotRoll,
+  generateAndDownloadExcelReport,
+} from '../utils/excelExporter';
 
 type SummaryScope = 'all' | 'foil' | 'sandwich';
 
@@ -67,6 +72,7 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [summarySortBy, setSummarySortBy] = useState<'width_lot_roll' | 'most_used'>('width_lot_roll');
   const [scope, setScope] = useState<SummaryScope>(initialScope);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
 
   useEffect(() => {
     if (isOpen) setScope(initialScope || 'all');
@@ -201,22 +207,9 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
       );
     }
 
-    // เรียง: หน้ากว้าง → ลาย → ล็อต → เบอร์ (ไม่สลับลายคนละลูก)
+    // เรียง: หน้ากว้าง (น้อย->มาก) → ท้อง (ขาว, ดำ, ไม้อ่อน, ไม้เข้ม, เทา, กลีบบัว) → ล็อต → เบอร์
     if (summarySortBy === 'width_lot_roll') {
-      list.sort((a, b) => {
-        if (Number(a.width) !== Number(b.width)) return Number(a.width) - Number(b.width);
-        const patComp = String(a.pattern).localeCompare(String(b.pattern), 'th');
-        if (patComp !== 0) return patComp;
-        const lotComp = a.lotNumber.localeCompare(b.lotNumber, undefined, {
-          numeric: true,
-          sensitivity: 'base',
-        });
-        if (lotComp !== 0) return lotComp;
-        return a.rollNumber.localeCompare(b.rollNumber, undefined, {
-          numeric: true,
-          sensitivity: 'base',
-        });
-      });
+      list.sort(compareWidthPatternLotRoll);
     } else {
       list.sort((a, b) => b.totalDeductedThisMonth - a.totalDeductedThisMonth);
     }
@@ -274,62 +267,93 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
 
     if (showFoil) {
       const headers = [
-        'ลำดับ',
+        'ลำดับลูก',
         'หน้ากว้าง (มม.)',
+        'ลายท้อง',
         'เลขล็อต',
         'เบอร์ม้วน',
-        'ลายฟอยล์',
-        'เมตรที่ใช้ลงแผ่นจริงเดือนนี้ (ม.)',
-        'NG ที่เสียเดือนนี้ (ม.)',
-        'รวมตัดในเดือนนี้ (ม.)',
-        'คงเหลือปัจจุบันในระบบ (ม.)',
-        'สัดส่วนคงเหลือ (%)',
+        'ยอดยกมาจากเดือนก่อน (ม.)',
+        'ประเภทงาน',
+        'เลขที่ SO / งานที่ใช้',
+        'วันที่เบิกใช้ตาม SO',
+        'จำนวนเมตรที่ใช้ (ม.)',
+        'NG ที่เสีย (ม.)',
+        'รวมตัดสุทธิ (ม.)',
+        'คงเหลือหลังตัด (ม.)',
+        'คงเหลือม้วนปัจจุบัน (ม.)',
         'สถานะม้วน',
-        'จำนวนครั้งที่ตัด',
-        'รายการใบงาน / SO ที่ตัด',
+        'ผู้บันทึก',
+        'หมายเหตุ',
       ];
-      const sortedForExport = [...rollUsageSummary].sort((a, b) => {
-        if (a.width !== b.width) return Number(a.width) - Number(b.width);
-        const lotComp = a.lotNumber.localeCompare(b.lotNumber, undefined, {
-          numeric: true,
-          sensitivity: 'base',
-        });
-        if (lotComp !== 0) return lotComp;
-        return a.rollNumber.localeCompare(b.rollNumber, undefined, {
-          numeric: true,
-          sensitivity: 'base',
-        });
+      const monthStartDate = `${selectedYear}-${selectedMonth}-01`;
+      const groupedForExport = buildMonthlyProductionRollGroups(rolls, monthlyRecords, {
+        startDate: monthStartDate,
+        allRecords: records,
       });
-      const rows = sortedForExport.map((item, idx) => {
-        const pctLeft =
-          item.totalMeters > 0
-            ? Math.round((item.currentRemaining / item.totalMeters) * 100)
-            : 0;
-        const statusText = item.isZeroedOut
-          ? 'ตัดเป็น 0 (เศษเหลือน้อย)'
-          : item.currentRemaining <= 0
+      const rows: string[] = [];
+      let totalLinesExport = 0;
+
+      groupedForExport.forEach((group, groupIdx) => {
+        const baseStatusText =
+          group.isZeroedOut || group.status === 'depleted' || group.currentRemaining <= 0
             ? 'หมดแล้ว'
-            : item.currentRemaining <= 50
+            : group.currentRemaining <= 50
               ? 'วิกฤต (<=50ม. สีแดง)'
-              : item.currentRemaining <= 200
+              : group.currentRemaining <= 200
                 ? 'เหลือน้อย (<=200ม. สีเหลือง)'
                 : 'พร้อมใช้งาน';
-        return [
-          idx + 1,
-          item.width,
-          `"${item.lotNumber}"`,
-          `"${item.rollNumber}"`,
-          `"${item.pattern}"`,
-          item.usedMetersThisMonth,
-          item.ngMetersThisMonth,
-          item.totalDeductedThisMonth,
-          item.currentRemaining,
-          `${pctLeft}%`,
-          `"${statusText}"`,
-          item.cutCount,
-          `"${item.soNumbers.join(', ')}"`,
-        ].join(',');
+        const statusText = group.receivedInPeriod
+          ? `รับใหม่ในเดือน (${group.totalMeters} ม.) · ${baseStatusText}`
+          : baseStatusText;
+
+        group.usages.forEach((usage, usageIdx) => {
+          totalLinesExport++;
+          rows.push(
+            [
+              usageIdx === 0 ? groupIdx + 1 : '',
+              group.width,
+              `"${group.pattern.replace(/"/g, '""')}"`,
+              `"${group.lotNumber.replace(/"/g, '""')}"`,
+              `"${group.rollNumber.replace(/"/g, '""')}"`,
+              usageIdx === 0 ? group.carriedForwardMeters : '',
+              `"${usage.workTypeLabel}"`,
+              `"${usage.soLabel.replace(/"/g, '""')}"`,
+              `"${usage.usageDate}"`,
+              usage.usedMeters,
+              usage.ngMeters,
+              usage.totalDeducted,
+              usage.remainingAfter,
+              usageIdx === 0 ? group.currentRemaining : '',
+              usageIdx === 0 ? `"${statusText}"` : '',
+              `"${usage.recordedBy.replace(/"/g, '""')}"`,
+              `"${usage.notes.replace(/"/g, '""')}"`,
+            ].join(',')
+          );
+        });
+
+        rows.push(
+          [
+            '',
+            group.width,
+            `"${group.pattern.replace(/"/g, '""')}"`,
+            `"${group.lotNumber.replace(/"/g, '""')}"`,
+            `"${group.rollNumber.replace(/"/g, '""')}"`,
+            group.carriedForwardMeters,
+            `"รวมลูกที่ ${groupIdx + 1}"`,
+            `"${group.usages.length} รายการ"`,
+            '',
+            group.totalUsedMeters,
+            group.totalNgMeters,
+            group.totalDeductedMeters,
+            '-',
+            group.currentRemaining,
+            `"${statusText}"`,
+            '',
+            '',
+          ].join(',')
+        );
       });
+
       rows.push(
         [
           'รวมทั้งสิ้น',
@@ -337,17 +361,21 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
           '-',
           '-',
           '-',
+          '-',
+          `"${groupedForExport.length} ลูก"`,
+          `"${totalLinesExport} รายการ"`,
+          '-',
           totalUsedMonth,
           totalNgMonth,
           totalDeductedMonth,
           '-',
           '-',
           '-',
-          monthlyRecords.length,
-          `"รวม ${rollsTouchedCount} ม้วน"`,
+          '-',
+          '-',
         ].join(',')
       );
-      parts.push('"=== ฟอยล์ ==="');
+      parts.push('"=== การผลิตประจำเดือน (ฟอยล์) เรียงตาม หน้ากว้าง > ท้อง > ล็อต > เบอร์ ==="');
       parts.push(headers.join(','));
       parts.push(...rows);
     }
@@ -584,26 +612,70 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
             </div>
           </div>
 
-          {/* Export CSV Button */}
-          <button
-            type="button"
-            onClick={handleExportMonthlyCSV}
-            disabled={
-              (showFoil && rollUsageSummary.length === 0 && !showSandwich) ||
-              (showSandwich && sandwichCount === 0 && !showFoil) ||
-              (showFoil &&
-                showSandwich &&
-                rollUsageSummary.length === 0 &&
-                sandwichCount === 0)
-            }
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
-          >
-            <Download className="w-4 h-4" />
-            <span>
-              ดาวน์โหลด CSV
-              {scope === 'sandwich' ? ' แซนวิช' : scope === 'foil' ? ' ฟอยล์' : ' รวม'}
-            </span>
-          </button>
+          {/* Export Actions */}
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            <button
+              type="button"
+              disabled={
+                isExportingExcel ||
+                (showFoil && rollUsageSummary.length === 0 && !showSandwich) ||
+                (showSandwich && sandwichCount === 0 && !showFoil) ||
+                (showFoil &&
+                  showSandwich &&
+                  rollUsageSummary.length === 0 &&
+                  sandwichCount === 0)
+              }
+              onClick={async () => {
+                setIsExportingExcel(true);
+                try {
+                  const pad = (n: number) => String(n).padStart(2, '0');
+                  const mIdx = Math.max(0, parseInt(selectedMonth, 10) - 1);
+                  const lastDay = new Date(selectedYear, mIdx + 1, 0);
+                  const startDate = `${selectedYear}-${selectedMonth}-01`;
+                  const endDate = `${lastDay.getFullYear()}-${pad(lastDay.getMonth() + 1)}-${pad(lastDay.getDate())}`;
+                  await generateAndDownloadExcelReport({
+                    reportType: 'monthly_production',
+                    materialFilter: scope,
+                    dateRange: {
+                      startDate,
+                      endDate,
+                      label: `${currentMonthLabel} ${thaiYear}`,
+                    },
+                    rolls,
+                    records,
+                    puRecords: sandwichRecords,
+                  });
+                } finally {
+                  setIsExportingExcel(false);
+                }
+              }}
+              className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+              title="ส่งออกรายงานการผลิตประจำเดือน (.xlsx) เรียงหน้ากว้าง > ท้อง > ล็อต > เบอร์"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>{isExportingExcel ? 'กำลังสร้าง...' : 'ส่งออก Excel (.xlsx)'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportMonthlyCSV}
+              disabled={
+                (showFoil && rollUsageSummary.length === 0 && !showSandwich) ||
+                (showSandwich && sandwichCount === 0 && !showFoil) ||
+                (showFoil &&
+                  showSandwich &&
+                  rollUsageSummary.length === 0 &&
+                  sandwichCount === 0)
+              }
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+            >
+              <Download className="w-4 h-4" />
+              <span>
+                ดาวน์โหลด CSV
+                {scope === 'sandwich' ? ' แซนวิช' : scope === 'foil' ? ' ฟอยล์' : ' รวม'}
+              </span>
+            </button>
+          </div>
         </div>
 
         {/* Main Content Area */}
@@ -849,18 +921,22 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {rollUsageSummary.map((item, idx) => {
-                      const isZeroed = Boolean(item.isZeroedOut);
                       const rem = item.currentRemaining;
-                      const isDepleted = rem <= 0 && !isZeroed;
+                      const isDepleted =
+                        Boolean(item.isZeroedOut) || item.status === 'depleted' || rem <= 0;
 
                       // Thresholds: <= 50 red, <= 200 yellow, > 200 normal
-                      const isRed = isZeroed || (rem > 0 && rem <= 50);
-                      const isYellow = rem > 50 && rem <= 200;
+                      const isRed = !isDepleted && rem > 0 && rem <= 50;
+                      const isYellow = !isDepleted && rem > 50 && rem <= 200;
 
                       return (
                         <tr
                           key={`${item.rollId}-${item.pattern}-${item.width}-${idx}`}
-                          className="hover:bg-amber-50/40 transition-colors"
+                          className={
+                            isDepleted
+                              ? 'bg-rose-50/70 hover:bg-rose-100/70 transition-colors'
+                              : 'hover:bg-amber-50/40 transition-colors'
+                          }
                         >
                           <td className="p-3.5 font-mono text-slate-400 font-medium">
                             {idx + 1}
@@ -901,7 +977,7 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
                           </td>
                           <td className="p-3.5 text-right">
                             <div className={`font-mono font-bold text-xs sm:text-sm ${
-                              isRed ? 'text-rose-700' : isYellow ? 'text-amber-700' : 'text-emerald-700'
+                              isDepleted || isRed ? 'text-rose-700' : isYellow ? 'text-amber-700' : 'text-emerald-700'
                             }`}>
                               {formatMeters(item.currentRemaining)}{' '}
                               <span className="text-[10px] font-normal text-slate-400">ม.</span>
@@ -913,16 +989,12 @@ export const MonthlySummaryModal: React.FC<MonthlySummaryModalProps> = ({
                             )}
                           </td>
                           <td className="p-3.5 text-center">
-                            {isZeroed ? (
+                            {isDepleted ? (
                               <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-300">
-                                ติ๊กเป็น 0 (เศษ)
-                              </span>
-                            ) : isDepleted ? (
-                              <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-200 text-slate-700">
                                 หมดแล้ว
                               </span>
                             ) : isRed ? (
-                              <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-300 animate-pulse">
+                              <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-300">
                                 &le; 50 ม. (แดง)
                               </span>
                             ) : isYellow ? (

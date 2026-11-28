@@ -391,7 +391,7 @@ export const PuSandwichView: React.FC<PuSandwichViewProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-600 mt-0.5">
-              ส่งออกไฟล์ Excel สรุปยอดตัดจริง SO, น้ำหนักคอยล์เหล็ก, และสถิติ NG สำหรับฝ่ายบัญชีและจัดซื้อใน 1 คลิก
+              ส่งออกไฟล์ Excel รายงานการผลิตประจำเดือน สต็อกไม่มีการเบิกใช้ และงาน PU แซนวิชใน 1 คลิก
             </p>
           </div>
         </div>

@@ -243,7 +243,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 id="btn-excel-report"
                 type="button"
                 onClick={onOpenExcelExport}
-                title="ส่งออกรายงาน Excel สำเร็จรูป สำหรับฝ่ายบัญชีและฝ่ายจัดซื้อ"
+                title="ส่งออกรายงาน Excel (การผลิตประจำเดือน สต็อกไม่มีการเบิกใช้ และฉบับสมบูรณ์)"
                 className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-900 text-xs font-bold transition-all cursor-pointer shadow-soft-xs group"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700 group-hover:scale-105 transition-transform" />
