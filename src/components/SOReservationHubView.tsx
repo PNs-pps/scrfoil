@@ -1,7 +1,11 @@
 import React, { useState, useMemo } from 'react';
 import { FoilRoll, StockCutRecord } from '../types';
 import { formatMeters, formatThaiDate } from '../utils/formatters';
-import { calculateRollReservationMetrics } from '../utils/reservationHelpers';
+import {
+  buildReservationChainMap,
+  calculateRollReservationMetrics,
+  computeRollReservationChain,
+} from '../utils/reservationHelpers';
 import { FoilStatusTube } from './FoilStatusTube';
 import { getPatternStyle } from '../utils/patternStyles';
 import {
@@ -56,6 +60,11 @@ export const SOReservationHubView: React.FC<SOReservationHubViewProps> = ({
       .filter((r) => !r.cutStatus || r.cutStatus === 'completed')
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }, [records]);
+
+  const reservationChainMap = useMemo(
+    () => buildReservationChainMap(rolls, records),
+    [rolls, records]
+  );
 
   // สถิติภาพรวม
   const totalReservedMeters = useMemo(() => {
@@ -294,6 +303,7 @@ export const SOReservationHubView: React.FC<SOReservationHubViewProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {filteredQueueRecords.map((record, idx) => {
                 const roll = rolls.find((r) => r.id === record.foilId);
+                const chainEntry = reservationChainMap.get(record.id);
                 const totalMeters = (Number(record.usedMeters) || 0) + (Number(record.ngMeters) || 0);
                 const isProcessing = processingRecordId === record.id;
                 const patternStyle = getPatternStyle(record.pattern);
@@ -321,7 +331,7 @@ export const SOReservationHubView: React.FC<SOReservationHubViewProps> = ({
 
                       <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-950 border border-amber-300 text-xs font-bold flex items-center gap-1">
                         <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
-                        รอตัด (จอง)
+                        รอตัด{chainEntry ? ` (คิวม้วน #${chainEntry.queuePosition})` : ' (จอง)'}
                       </span>
                     </div>
 
@@ -350,6 +360,11 @@ export const SOReservationHubView: React.FC<SOReservationHubViewProps> = ({
                         <div className="text-[10px] text-slate-500 font-mono">
                           (ใช้ {formatMeters(record.usedMeters)} + NG {formatMeters(record.ngMeters)})
                         </div>
+                        {chainEntry && (
+                          <div className="text-[10px] text-amber-800 font-mono font-semibold mt-0.5">
+                            {formatMeters(chainEntry.remainingBefore)} &rarr; {formatMeters(chainEntry.remainingAfter)} ม.
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -430,7 +445,14 @@ export const SOReservationHubView: React.FC<SOReservationHubViewProps> = ({
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {rollsWithReservations.map(({ roll, metrics }) => {
-                const rollReservations = reservedRecords.filter((r) => r.foilId === roll.id);
+                const chain = computeRollReservationChain(roll, records);
+                const recordsById = new Map(reservedRecords.map((r) => [r.id, r]));
+                const orderedRollReservations = chain.entries
+                  .map((entry) => ({
+                    record: recordsById.get(entry.recordId),
+                    entry,
+                  }))
+                  .filter((x): x is { record: StockCutRecord; entry: typeof x.entry } => Boolean(x.record));
                 const patternStyle = getPatternStyle(roll.pattern);
 
                 return (
@@ -454,7 +476,7 @@ export const SOReservationHubView: React.FC<SOReservationHubViewProps> = ({
 
                       <div className="text-right">
                         <span className="text-xs font-mono font-bold text-amber-900 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                          จอง {formatMeters(metrics.reservedMeters)} ม. ({rollReservations.length} คิว)
+                          จอง {formatMeters(metrics.reservedMeters)} ม. ({orderedRollReservations.length} คิว)
                         </span>
                       </div>
                     </div>
@@ -465,25 +487,35 @@ export const SOReservationHubView: React.FC<SOReservationHubViewProps> = ({
                     {/* รายการ SO ที่จองในม้วนนี้ */}
                     <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200/70">
                       <span className="text-[10px] font-bold text-slate-500 block mb-1">
-                        คิว SO ที่รอตัดในม้วนนี้:
+                        คิว SO ที่รอตัดในม้วนนี้ (เรียงตามลำดับต่อเนื่อง):
                       </span>
                       <div className="space-y-1">
-                        {rollReservations.map((r) => (
+                        {orderedRollReservations.map(({ record: r, entry }) => (
                           <div
                             key={r.id}
-                            className="flex items-center justify-between text-xs py-1 px-1.5 rounded hover:bg-white transition-colors"
+                            className="flex items-center justify-between gap-2 text-xs py-1 px-1.5 rounded hover:bg-white transition-colors"
                           >
-                            <span className="font-mono font-bold text-slate-900">
-                              {r.soNumber}
-                            </span>
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono text-amber-900 font-semibold text-[11px]">
-                                {formatMeters((Number(r.usedMeters) || 0) + (Number(r.ngMeters) || 0))} ม.
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-950 font-bold shrink-0">
+                                #{entry.queuePosition}
                               </span>
+                              <span className="font-mono font-bold text-slate-900 truncate">
+                                {r.soNumber}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <div className="text-right font-mono">
+                                <span className="text-amber-900 font-semibold text-[11px]">
+                                  -{formatMeters(entry.deducted)} ม.
+                                </span>
+                                <span className="text-[10px] text-slate-500 ml-1.5">
+                                  ({formatMeters(entry.remainingBefore)} &rarr; {formatMeters(entry.remainingAfter)})
+                                </span>
+                              </div>
                               <button
                                 type="button"
                                 onClick={() => handleQuickConfirm(r)}
-                                className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 hover:bg-emerald-200 transition-colors"
+                                className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 hover:bg-emerald-200 transition-colors cursor-pointer"
                               >
                                 ยืนยันผลิต
                               </button>

@@ -14,6 +14,153 @@ export interface RollReservationMetrics {
   reservedCount: number;
 }
 
+export interface ReservationChainEntry {
+  recordId: string;
+  foilId: string;
+  remainingBefore: number;
+  remainingAfter: number;
+  deducted: number;
+  queuePosition: number;
+}
+
+export interface RollReservationChain {
+  entries: ReservationChainEntry[];
+  byRecordId: Map<string, ReservationChainEntry>;
+  physicalRemainingMeters: number;
+  totalReservedMeters: number;
+  projectedRemainingMeters: number;
+}
+
+/**
+ * คำนวณยอดเมตรที่หักจากรายการจอง/ตัดอย่างปลอดภัย (รองรับทั้ง totalDeducted และ usedMeters + ngMeters)
+ */
+export const getReservationDeductedMeters = (r: StockCutRecord): number => {
+  const sumParts = round2(Math.abs(Number(r.usedMeters) || 0) + Math.abs(Number(r.ngMeters) || 0));
+  if (r.totalDeducted !== undefined && r.totalDeducted !== null && !Number.isNaN(Number(r.totalDeducted))) {
+    const td = round2(Math.abs(Number(r.totalDeducted)));
+    if (td > 0 || sumParts === 0) return td;
+  }
+  return sumParts;
+};
+
+/**
+ * เรียงลำดับคิวจองในม้วนเดียวกันตามลำดับเวลาที่สร้างก่อน-หลังอย่างเสถียร
+ */
+const compareReservationQueueOrder = (a: StockCutRecord, b: StockCutRecord): number => {
+  const createdA = (a.createdAt || '').trim();
+  const createdB = (b.createdAt || '').trim();
+  if (createdA && createdB) {
+    const timeA = Date.parse(createdA);
+    const timeB = Date.parse(createdB);
+    if (!Number.isNaN(timeA) && !Number.isNaN(timeB) && timeA !== timeB) {
+      return timeA - timeB;
+    }
+    const lexCreated = createdA.localeCompare(createdB);
+    if (lexCreated !== 0) return lexCreated;
+  } else if (createdA !== createdB) {
+    return createdA ? 1 : -1;
+  }
+
+  const dateA = (a.usageDate || a.recordedDate || '').trim();
+  const dateB = (b.usageDate || b.recordedDate || '').trim();
+  const dateCmp = dateA.localeCompare(dateB);
+  if (dateCmp !== 0) return dateCmp;
+
+  return String(a.id || '').localeCompare(String(b.id || ''));
+};
+
+/**
+ * คำนวณยอดคงเหลือก่อน-หลังแบบต่อเนื่องสำหรับรายการจองรอตัด (cutStatus === 'reserved') ของม้วนหนึ่ง ๆ
+ * โดยเริ่มจากยอดคงเหลือจริงปัจจุบันของม้วน แล้วหักต่อเนื่องตามลำดับคิวทีละใบงาน
+ */
+export const computeRollReservationChain = (
+  roll: FoilRoll,
+  records: StockCutRecord[] = []
+): RollReservationChain => {
+  const physicalRemainingMeters = roll.isZeroedOut
+    ? 0
+    : Math.max(0, round2(Number(roll.remainingMeters) || 0));
+
+  const rollReservations = records
+    .filter(
+      (r) =>
+        r.foilId === roll.id &&
+        r.cutStatus === 'reserved' &&
+        isRecordSpecCompatibleWithRoll(roll, r)
+    )
+    .sort(compareReservationQueueOrder);
+
+  const entries: ReservationChainEntry[] = [];
+  const byRecordId = new Map<string, ReservationChainEntry>();
+
+  let runningBalance = physicalRemainingMeters;
+  let totalReservedMeters = 0;
+
+  rollReservations.forEach((r, idx) => {
+    const deducted = getReservationDeductedMeters(r);
+    const remainingBefore = round2(runningBalance);
+    const remainingAfter = Math.max(0, round2(remainingBefore - deducted));
+    runningBalance = remainingAfter;
+    totalReservedMeters = round2(totalReservedMeters + deducted);
+
+    const entry: ReservationChainEntry = {
+      recordId: r.id,
+      foilId: roll.id,
+      remainingBefore,
+      remainingAfter,
+      deducted,
+      queuePosition: idx + 1,
+    };
+    entries.push(entry);
+    byRecordId.set(r.id, entry);
+  });
+
+  const projectedRemainingMeters = Math.max(0, round2(physicalRemainingMeters - totalReservedMeters));
+
+  return {
+    entries,
+    byRecordId,
+    physicalRemainingMeters,
+    totalReservedMeters,
+    projectedRemainingMeters,
+  };
+};
+
+/**
+ * สร้าง Map ของยอดคงเหลือแบบต่อเนื่อง (recordId -> ReservationChainEntry) สำหรับรายการจองทั้งหมดทุกม้วน
+ */
+export const buildReservationChainMap = (
+  rolls: FoilRoll[] = [],
+  records: StockCutRecord[] = []
+): Map<string, ReservationChainEntry> => {
+  const result = new Map<string, ReservationChainEntry>();
+  if (!rolls.length || !records.length) return result;
+
+  const reservedByFoilId = new Map<string, StockCutRecord[]>();
+  records.forEach((r) => {
+    if (r.cutStatus !== 'reserved' || !r.foilId) return;
+    const list = reservedByFoilId.get(r.foilId);
+    if (list) {
+      list.push(r);
+    } else {
+      reservedByFoilId.set(r.foilId, [r]);
+    }
+  });
+
+  if (reservedByFoilId.size === 0) return result;
+
+  rolls.forEach((roll) => {
+    const rollReservations = reservedByFoilId.get(roll.id);
+    if (!rollReservations || rollReservations.length === 0) return;
+    const chain = computeRollReservationChain(roll, rollReservations);
+    chain.byRecordId.forEach((entry, recordId) => {
+      result.set(recordId, entry);
+    });
+  });
+
+  return result;
+};
+
 /**
  * คำนวณสถานะความยาวและการจองของม้วนฟอยล์แบบไดนามิกจากรายการ Records
  */
@@ -22,7 +169,7 @@ export const calculateRollReservationMetrics = (
   records: StockCutRecord[] = []
 ): RollReservationMetrics => {
   const total = Number(roll.totalMeters) || 0;
-  const remaining = Number(roll.remainingMeters) || 0;
+  const remaining = roll.isZeroedOut ? 0 : Math.max(0, round2(Number(roll.remainingMeters) || 0));
 
   // ค้นหารายการที่รอตัด (reserved) ของม้วนนี้ (ต้องตรงหน้ากว้าง/ลายของม้วนด้วย)
   const rollReservations = records.filter(
@@ -34,7 +181,7 @@ export const calculateRollReservationMetrics = (
 
   const reservedCount = rollReservations.length;
   const reservedMeters = round2(
-    rollReservations.reduce((sum, r) => sum + (Number(r.usedMeters) || 0) + (Number(r.ngMeters) || 0), 0)
+    rollReservations.reduce((sum, r) => sum + getReservationDeductedMeters(r), 0)
   );
 
   const projectedRemainingMeters = Math.max(0, round2(remaining - reservedMeters));

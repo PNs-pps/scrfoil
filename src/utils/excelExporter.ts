@@ -123,11 +123,150 @@ function styleHeaderRow(row: ExcelJS.Row, bgArgb: string) {
   });
 }
 
+const fx = (formula: string): ExcelJS.CellValue =>
+  ({ formula } as unknown as ExcelJS.CellFormulaValue);
+
+function colNumToLetter(colNum: number): string {
+  let n = colNum;
+  let s = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    s = String.fromCharCode(65 + rem) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+
+function populateFilterDropdown(
+  ws: ExcelJS.Worksheet,
+  targetCell: ExcelJS.Cell,
+  listColNumber: number,
+  headerLabel: string,
+  values: (string | number)[],
+  options?: { isNumeric?: boolean }
+) {
+  const isNumeric = Boolean(options?.isNumeric);
+  const col = ws.getColumn(listColNumber);
+  col.hidden = true;
+
+  ws.getCell(1, listColNumber).value = headerLabel;
+  ws.getCell(2, listColNumber).value = 'ทั้งหมด';
+
+  const seen = new Set<string>();
+  const uniqueValues: (string | number)[] = [];
+  values.forEach((v) => {
+    const key = String(v).trim();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    uniqueValues.push(isNumeric ? Number(v) : key);
+  });
+
+  uniqueValues.forEach((val, idx) => {
+    const c = ws.getCell(idx + 3, listColNumber);
+    c.value = val;
+    if (!isNumeric) {
+      c.numFmt = '@';
+    }
+  });
+
+  const lastRow = Math.max(2, uniqueValues.length + 2);
+  const colLetter = colNumToLetter(listColNumber);
+  targetCell.value = 'ทั้งหมด';
+  if (!isNumeric) {
+    targetCell.numFmt = '@';
+  }
+  targetCell.dataValidation = {
+    type: 'list',
+    allowBlank: true,
+    formulae: [`=$${colLetter}$2:$${colLetter}$${lastRow}`],
+    showErrorMessage: false,
+  };
+}
+
+function styleSearchBanner(ws: ExcelJS.Worksheet, range: string, titleText: string, bgArgb = '312E81') {
+  ws.mergeCells(range);
+  const rowNum = Number(range.match(/\d+/)?.[0] || 4);
+  const row = ws.getRow(rowNum);
+  row.height = 22;
+  const firstCol = range.split(':')[0];
+  const cell = ws.getCell(firstCol);
+  cell.value = titleText;
+  cell.fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { argb: `FF${bgArgb}` },
+  };
+  cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+  cell.alignment = { vertical: 'middle', horizontal: 'left' };
+  const maxColLetter = range.split(':')[1].replace(/\d+/g, '');
+  const maxColNum = maxColLetter.split('').reduce((acc, ch) => acc * 26 + ch.charCodeAt(0) - 64, 0);
+  for (let colNum = 1; colNum <= maxColNum; colNum++) {
+    const c = ws.getCell(rowNum, colNum);
+    c.fill = {
+      type: 'pattern',
+      pattern: 'solid',
+      fgColor: { argb: `FF${bgArgb}` },
+    };
+    applyCellBorder(c, 'thin');
+  }
+}
+
+function styleSearchLabelCell(cell: ExcelJS.Cell, text: string, isResult = false) {
+  cell.value = text;
+  cell.fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { argb: isResult ? 'FFECFDF5' : 'FFE0E7FF' },
+  };
+  cell.font = {
+    name: 'Tahoma',
+    size: 9,
+    bold: true,
+    color: { argb: isResult ? 'FF065F46' : 'FF1E1B4B' },
+  };
+  cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+  applyCellBorder(cell, 'thin');
+}
+
+function styleSearchInputCell(cell: ExcelJS.Cell) {
+  cell.fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { argb: 'FFFEF9C3' }, // Amber/Yellow-100: ช่องเลือกค้นหา
+  };
+  cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF1E293B' } };
+  cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+  cell.border = {
+    top: { style: 'medium', color: { argb: 'FF6366F1' } },
+    left: { style: 'medium', color: { argb: 'FF6366F1' } },
+    bottom: { style: 'medium', color: { argb: 'FF6366F1' } },
+    right: { style: 'medium', color: { argb: 'FF6366F1' } },
+  };
+}
+
+function styleSearchResultCell(cell: ExcelJS.Cell, numFmt = '#,##0.00', align: 'right' | 'center' = 'right') {
+  cell.fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { argb: 'FFF0FDF4' },
+  };
+  cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FF065F46' } };
+  cell.alignment = { vertical: 'middle', horizontal: align };
+  cell.numFmt = numFmt;
+  cell.border = {
+    top: { style: 'medium', color: { argb: 'FF10B981' } },
+    left: { style: 'medium', color: { argb: 'FF10B981' } },
+    bottom: { style: 'medium', color: { argb: 'FF10B981' } },
+    right: { style: 'medium', color: { argb: 'FF10B981' } },
+  };
+}
+
 /**
  * Auto-fit column widths based on cell content
  */
 function autoFitColumns(worksheet: ExcelJS.Worksheet, minWidth = 10, maxWidth = 45) {
   worksheet.columns.forEach((column, colIdx) => {
+    if (column.hidden) return;
     const colNumber = colIdx + 1;
     let maxLen = 0;
     column.eachCell?.({ includeEmpty: false }, (cell) => {
@@ -424,7 +563,7 @@ export function buildMonthlyProductionFoilSheet(
   const totalUsageRows = groups.reduce((s, g) => s + g.usages.length, 0);
 
   const ws = workbook.addWorksheet('การผลิตประจำเดือน (ฟอยล์)', {
-    views: [{ state: 'frozen', ySplit: 4 }],
+    views: [{ state: 'frozen', ySplit: 8 }],
   });
 
   ws.mergeCells('A1:P1');
@@ -440,7 +579,49 @@ export function buildMonthlyProductionFoilSheet(
   subTitleCell.font = { name: 'Tahoma', size: 10, italic: true, color: { argb: 'FF64748B' } };
   ws.getRow(2).height = 20;
 
-  ws.addRow([]); // Blank line
+  ws.getRow(3).height = 8; // Blank separator
+
+  // =========================================================================
+  // ตารางค้นหา / เลือกดูข้อมูลเฉพาะส่วน (แถว 4-6 แยกจากตารางหลัก)
+  // =========================================================================
+  styleSearchBanner(
+    ws,
+    'A4:P4',
+    '🔍 ตารางค้นหา / เลือกดูข้อมูลเฉพาะส่วน (คลิกเลือกค่าในช่องสีเหลืองแถวที่ 6 เพื่อดูสรุปผลทันที)',
+    '312E81'
+  );
+
+  ws.getRow(5).height = 24;
+  ws.mergeCells('A5:B5');
+  styleSearchLabelCell(ws.getCell('A5'), 'หน้ากว้าง (มม.)');
+  styleSearchLabelCell(ws.getCell('C5'), 'ลายท้อง');
+  styleSearchLabelCell(ws.getCell('D5'), 'ล็อต (Lot)');
+  styleSearchLabelCell(ws.getCell('E5'), 'เบอร์ม้วน');
+  styleSearchLabelCell(ws.getCell('F5'), 'สถานะม้วน');
+  styleSearchLabelCell(ws.getCell('G5'), 'ประเภทงาน');
+  ws.mergeCells('H5:I5');
+  styleSearchLabelCell(ws.getCell('H5'), 'เลขที่ SO / งาน');
+
+  styleSearchLabelCell(ws.getCell('J5'), 'ใช้รวมตามค้นหา (ม.)', true);
+  styleSearchLabelCell(ws.getCell('K5'), 'NG ตามค้นหา (ม.)', true);
+  styleSearchLabelCell(ws.getCell('L5'), 'ตัดสุทธิตามค้นหา (ม.)', true);
+  styleSearchLabelCell(ws.getCell('M5'), 'รายการที่พบ', true);
+  styleSearchLabelCell(ws.getCell('N5'), 'คงเหลือม้วนที่ตรง (ม.)', true);
+  ws.mergeCells('O5:P5');
+  styleSearchLabelCell(ws.getCell('O5'), 'อัตรา NG (%)', true);
+
+  ws.getRow(6).height = 24;
+  ws.mergeCells('A6:B6');
+  ws.mergeCells('H6:I6');
+  ws.mergeCells('O6:P6');
+  ['A6', 'C6', 'D6', 'E6', 'F6', 'G6', 'H6'].forEach((addr) => {
+    styleSearchInputCell(ws.getCell(addr));
+  });
+  // Ensure borders across merged input/result ranges
+  applyCellBorder(ws.getCell('B6'), 'medium');
+  applyCellBorder(ws.getCell('I6'), 'medium');
+
+  ws.getRow(7).height = 10; // ช่องว่างแยกตารางค้นหาออกจากตารางหลัก
 
   const headers = [
     'ลำดับลูก',
@@ -461,21 +642,37 @@ export function buildMonthlyProductionFoilSheet(
     'หมายเหตุ',
   ];
 
-  const headerRow = ws.addRow(headers);
+  const headerRow = ws.getRow(8);
+  headerRow.values = headers;
   styleHeaderRow(headerRow, STYLES.headerBgAmber);
 
-  let rowIndex = 5;
-  const firstDataRow = 5;
+  let rowIndex = 9;
+  const firstDataRow = 9;
+
+  const widthOptions: number[] = [];
+  const patternOptions: string[] = [];
+  const lotOptions: string[] = [];
+  const rollOptions: string[] = [];
+  const soOptions: string[] = [];
 
   groups.forEach((group, groupIdx) => {
     const groupStartRow = rowIndex;
     const isAltGroup = groupIdx % 2 === 1;
     const isRollDepleted =
       group.isZeroedOut || group.status === 'depleted' || group.currentRemaining <= 0;
+    const baseStatusText = isRollDepleted ? 'หมดแล้ว' : 'พร้อมใช้';
+
+    if (group.width > 0) widthOptions.push(group.width);
+    if (group.pattern) patternOptions.push(group.pattern);
+    if (group.lotNumber) lotOptions.push(group.lotNumber);
+    if (group.rollNumber) rollOptions.push(group.rollNumber);
 
     group.usages.forEach((usage, usageIdx) => {
       const isFirstInRoll = usageIdx === 0;
-      const row = ws.addRow([
+      if (usage.soLabel) soOptions.push(usage.soLabel);
+
+      const row = ws.getRow(rowIndex);
+      row.values = [
         isFirstInRoll ? groupIdx + 1 : '',
         isFirstInRoll ? (group.width || '-') : '',
         isFirstInRoll ? group.pattern : '',
@@ -492,7 +689,7 @@ export function buildMonthlyProductionFoilSheet(
         isFirstInRoll ? group.currentRemaining : '',
         usage.recordedBy,
         usage.notes,
-      ]);
+      ];
 
       row.height = 22;
       const isMergedRollCol = (colNumber: number) =>
@@ -589,6 +786,19 @@ export function buildMonthlyProductionFoilSheet(
         }
       });
 
+      // คอลัมน์ซ่อน R..AB สำหรับตารางค้นหาด้านบน (ไม่ผสานเซลล์เพื่อให้ COUNTIFS/SUMIFS แม่นยำ)
+      ws.getCell(rowIndex, 18).value = Number(group.width) || 0;
+      ws.getCell(rowIndex, 19).value = `K:${group.pattern}`;
+      ws.getCell(rowIndex, 20).value = `K:${group.lotNumber}`;
+      ws.getCell(rowIndex, 21).value = `K:${group.rollNumber}`;
+      ws.getCell(rowIndex, 22).value = `K:${baseStatusText}`;
+      ws.getCell(rowIndex, 23).value = `K:${usage.workTypeLabel}`;
+      ws.getCell(rowIndex, 24).value = `K:${usage.soLabel}`;
+      ws.getCell(rowIndex, 25).value = isFirstInRoll ? group.currentRemaining : 0;
+      ws.getCell(rowIndex, 26).value = usage.usedMeters;
+      ws.getCell(rowIndex, 27).value = usage.ngMeters;
+      ws.getCell(rowIndex, 28).value = usage.totalDeducted;
+
       rowIndex++;
     });
 
@@ -607,13 +817,13 @@ export function buildMonthlyProductionFoilSheet(
       });
     }
 
-    const baseStatusText = isRollDepleted ? 'หมดแล้ว' : 'พร้อมใช้';
     const rollStatusSummary = group.receivedInPeriod
       ? `รับใหม่ในเดือน (${formatMeters(group.totalMeters)} ม.) · ${baseStatusText}`
       : baseStatusText;
 
     // แถวสรุปรวมของม้วนนี้ (ใช้ SUBTOTAL(9,...) เพื่อไม่ให้ซ้ำกับ Grand Total)
-    const subRow = ws.addRow([
+    const subRow = ws.getRow(rowIndex);
+    subRow.values = [
       `รวมลูกที่ ${groupIdx + 1} (${group.width || '-'} มม. · ${group.pattern} · ${group.lotNumber} #${group.rollNumber})`,
       '',
       '',
@@ -623,14 +833,14 @@ export function buildMonthlyProductionFoilSheet(
       '',
       `${group.usages.length} รายการ`,
       '',
-      { formula: `SUBTOTAL(9,J${groupStartRow}:J${groupEndRow})` },
-      { formula: `SUBTOTAL(9,K${groupStartRow}:K${groupEndRow})` },
-      { formula: `SUBTOTAL(9,L${groupStartRow}:L${groupEndRow})` },
+      fx(`SUBTOTAL(9,J${groupStartRow}:J${groupEndRow})`),
+      fx(`SUBTOTAL(9,K${groupStartRow}:K${groupEndRow})`),
+      fx(`SUBTOTAL(9,L${groupStartRow}:L${groupEndRow})`),
       '-',
       group.currentRemaining,
       '',
       rollStatusSummary,
-    ]);
+    ];
 
     ws.mergeCells(`A${rowIndex}:G${rowIndex}`);
     subRow.height = 22;
@@ -661,9 +871,12 @@ export function buildMonthlyProductionFoilSheet(
     rowIndex++;
   });
 
+  const searchEndRow = Math.max(firstDataRow, rowIndex - 1);
+
   if (groups.length > 0) {
     const lastDataRow = rowIndex - 1;
-    const totalRow = ws.addRow([
+    const totalRow = ws.getRow(rowIndex);
+    totalRow.values = [
       `รวมการผลิตประจำเดือนทั้งหมด (${groups.length} ลูก / ${totalUsageRows} รายการ)`,
       '',
       '',
@@ -673,14 +886,14 @@ export function buildMonthlyProductionFoilSheet(
       '',
       '',
       '',
-      { formula: `SUBTOTAL(9,J${firstDataRow}:J${lastDataRow})` },
-      { formula: `SUBTOTAL(9,K${firstDataRow}:K${lastDataRow})` },
-      { formula: `SUBTOTAL(9,L${firstDataRow}:L${lastDataRow})` },
+      fx(`SUBTOTAL(9,J${firstDataRow}:J${lastDataRow})`),
+      fx(`SUBTOTAL(9,K${firstDataRow}:K${lastDataRow})`),
+      fx(`SUBTOTAL(9,L${firstDataRow}:L${lastDataRow})`),
       '-',
       '-',
       '',
       '',
-    ]);
+    ];
 
     ws.mergeCells(`A${rowIndex}:I${rowIndex}`);
     totalRow.height = 26;
@@ -701,6 +914,93 @@ export function buildMonthlyProductionFoilSheet(
       }
     });
   }
+
+  // ซ่อนคอลัมน์ตัวช่วย R..AB
+  for (let c = 18; c <= 28; c++) {
+    ws.getColumn(c).hidden = true;
+  }
+
+  // เติมรายการ Dropdown ค้นหาในคอลัมน์ซ่อน AC..AI
+  populateFilterDropdown(
+    ws,
+    ws.getCell('A6'),
+    29,
+    'หน้ากว้าง',
+    [...widthOptions].sort((a, b) => a - b),
+    { isNumeric: true }
+  );
+  populateFilterDropdown(
+    ws,
+    ws.getCell('C6'),
+    30,
+    'ลายท้อง',
+    [...patternOptions].sort((a, b) => {
+      const ra = getPatternSortRank(a);
+      const rb = getPatternSortRank(b);
+      return ra !== rb ? ra - rb : a.localeCompare(b, 'th');
+    })
+  );
+  populateFilterDropdown(
+    ws,
+    ws.getCell('D6'),
+    31,
+    'ล็อต',
+    [...lotOptions].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+  );
+  populateFilterDropdown(
+    ws,
+    ws.getCell('E6'),
+    32,
+    'เบอร์ม้วน',
+    [...rollOptions].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+  );
+  populateFilterDropdown(ws, ws.getCell('F6'), 33, 'สถานะม้วน', ['พร้อมใช้', 'หมดแล้ว']);
+  populateFilterDropdown(ws, ws.getCell('G6'), 34, 'ประเภทงาน', ['มี SO', 'ไม่มี SO']);
+  populateFilterDropdown(
+    ws,
+    ws.getCell('H6'),
+    35,
+    'SO',
+    [...soOptions].sort((a, b) => a.localeCompare(b, 'th', { numeric: true }))
+  );
+
+  // สูตรคำนวณผลลัพธ์ในตารางค้นหาแถว 6
+  const criteria7 = [
+    `R${firstDataRow}:R${searchEndRow},IF($A$6="ทั้งหมด",">=-1",$A$6)`,
+    `S${firstDataRow}:S${searchEndRow},IF($C$6="ทั้งหมด","*","K:"&$C$6)`,
+    `T${firstDataRow}:T${searchEndRow},IF($D$6="ทั้งหมด","*","K:"&$D$6)`,
+    `U${firstDataRow}:U${searchEndRow},IF($E$6="ทั้งหมด","*","K:"&$E$6)`,
+    `V${firstDataRow}:V${searchEndRow},IF($F$6="ทั้งหมด","*","K:"&$F$6)`,
+    `W${firstDataRow}:W${searchEndRow},IF($G$6="ทั้งหมด","*","K:"&$G$6)`,
+    `X${firstDataRow}:X${searchEndRow},IF($H$6="ทั้งหมด","*","K:"&$H$6)`,
+  ].join(',');
+
+  const rollCriteria5 = [
+    `R${firstDataRow}:R${searchEndRow},IF($A$6="ทั้งหมด",">=-1",$A$6)`,
+    `S${firstDataRow}:S${searchEndRow},IF($C$6="ทั้งหมด","*","K:"&$C$6)`,
+    `T${firstDataRow}:T${searchEndRow},IF($D$6="ทั้งหมด","*","K:"&$D$6)`,
+    `U${firstDataRow}:U${searchEndRow},IF($E$6="ทั้งหมด","*","K:"&$E$6)`,
+    `V${firstDataRow}:V${searchEndRow},IF($F$6="ทั้งหมด","*","K:"&$F$6)`,
+  ].join(',');
+
+  ws.getCell('J6').value = fx(`SUMIFS(Z${firstDataRow}:Z${searchEndRow},${criteria7})`);
+  styleSearchResultCell(ws.getCell('J6'), '#,##0.00', 'right');
+
+  ws.getCell('K6').value = fx(`SUMIFS(AA${firstDataRow}:AA${searchEndRow},${criteria7})`);
+  styleSearchResultCell(ws.getCell('K6'), '#,##0.00', 'right');
+
+  ws.getCell('L6').value = fx(`SUMIFS(AB${firstDataRow}:AB${searchEndRow},${criteria7})`);
+  styleSearchResultCell(ws.getCell('L6'), '#,##0.00', 'right');
+
+  ws.getCell('M6').value = fx(`COUNTIFS(${criteria7})`);
+  styleSearchResultCell(ws.getCell('M6'), '#,##0 "รายการ"', 'center');
+
+  ws.getCell('N6').value = fx(`SUMIFS(Y${firstDataRow}:Y${searchEndRow},${rollCriteria5})`);
+  styleSearchResultCell(ws.getCell('N6'), '#,##0.00', 'right');
+
+  ws.getCell('O6').value = fx('IF(L6>0,K6/L6,0)');
+  styleSearchResultCell(ws.getCell('O6'), '0.0%', 'center');
+  applyCellBorder(ws.getCell('P6'), 'medium');
 
   autoFitColumns(ws);
 }
@@ -730,7 +1030,7 @@ function buildMonthlyProductionSandwichSheet(
   });
 
   const ws = workbook.addWorksheet('การผลิตประจำเดือน (แซนวิช)', {
-    views: [{ state: 'frozen', ySplit: 4 }],
+    views: [{ state: 'frozen', ySplit: 8 }],
   });
 
   ws.mergeCells('A1:L1');
@@ -746,7 +1046,41 @@ function buildMonthlyProductionSandwichSheet(
   subTitleCell.font = { name: 'Tahoma', size: 10, italic: true, color: { argb: 'FF64748B' } };
   ws.getRow(2).height = 20;
 
-  ws.addRow([]);
+  ws.getRow(3).height = 8;
+
+  // ตารางค้นหา / เลือกดูข้อมูลเฉพาะส่วน (แถว 4-6 แยกจากตารางหลัก)
+  styleSearchBanner(
+    ws,
+    'A4:L4',
+    '🔍 ตารางค้นหา / เลือกดูข้อมูล PU Sandwich (คลิกเลือกค่าในช่องสีเหลืองแถวที่ 6 เพื่อดูสรุปผลทันที)',
+    '065F46'
+  );
+
+  ws.getRow(5).height = 24;
+  ws.mergeCells('A5:B5');
+  styleSearchLabelCell(ws.getCell('A5'), 'สีคอล์ย');
+  styleSearchLabelCell(ws.getCell('C5'), 'ความหนา (มม.)');
+  styleSearchLabelCell(ws.getCell('D5'), 'เบอร์คอล์ย');
+  ws.mergeCells('E5:F5');
+  styleSearchLabelCell(ws.getCell('E5'), 'เลขที่ SO / งาน');
+  styleSearchLabelCell(ws.getCell('G5'), 'ความยาว SO รวม (ม.)', true);
+  styleSearchLabelCell(ws.getCell('H5'), 'NG รวม (ม.)', true);
+  styleSearchLabelCell(ws.getCell('I5'), 'น้ำหนักใช้รวม (กก.)', true);
+  styleSearchLabelCell(ws.getCell('J5'), 'NG รวม (กก.)', true);
+  ws.mergeCells('K5:L5');
+  styleSearchLabelCell(ws.getCell('K5'), 'จำนวนรายการที่พบ', true);
+
+  ws.getRow(6).height = 24;
+  ws.mergeCells('A6:B6');
+  ws.mergeCells('E6:F6');
+  ws.mergeCells('K6:L6');
+  ['A6', 'C6', 'D6', 'E6'].forEach((addr) => {
+    styleSearchInputCell(ws.getCell(addr));
+  });
+  applyCellBorder(ws.getCell('B6'), 'medium');
+  applyCellBorder(ws.getCell('F6'), 'medium');
+
+  ws.getRow(7).height = 10;
 
   const headers = [
     'ลำดับ',
@@ -763,19 +1097,37 @@ function buildMonthlyProductionSandwichSheet(
     'หมายเหตุ',
   ];
 
-  const headerRow = ws.addRow(headers);
+  const headerRow = ws.getRow(8);
+  headerRow.values = headers;
   styleHeaderRow(headerRow, STYLES.headerBgEmerald);
+  ws.autoFilter = 'A8:L8';
 
-  let rowIndex = 5;
+  const firstDataRow = 9;
+  let rowIndex = 9;
+
+  const colorOpts: string[] = [];
+  const thickOpts: string[] = [];
+  const coilOpts: string[] = [];
+  const soOpts: string[] = [];
+
   sorted.forEach((rec, idx) => {
     const wUsed = Number(rec.weightUsed ?? Number(rec.weightBefore || 0) - Number(rec.weightAfter || 0));
     const soText = String(rec.soNumber || '').trim() || 'ไม่มี SO';
+    const colorText = rec.coilColor || '-';
+    const thickText = rec.thickness || '-';
+    const coilText = rec.coilNumber || '-';
 
-    const row = ws.addRow([
+    colorOpts.push(colorText);
+    thickOpts.push(thickText);
+    coilOpts.push(coilText);
+    soOpts.push(soText);
+
+    const row = ws.getRow(rowIndex);
+    row.values = [
       idx + 1,
-      rec.coilColor || '-',
-      rec.thickness || '-',
-      rec.coilNumber || '-',
+      colorText,
+      thickText,
+      coilText,
       soText,
       String(rec.productionDate || rec.createdAt || '').slice(0, 10) || '-',
       Number(rec.soLengthMeters || 0),
@@ -784,7 +1136,7 @@ function buildMonthlyProductionSandwichSheet(
       Number(rec.ngKg || 0),
       rec.recordedBy || '-',
       rec.notes || '-',
-    ]);
+    ];
 
     row.height = 22;
     row.eachCell((cell, colNumber) => {
@@ -804,26 +1156,36 @@ function buildMonthlyProductionSandwichSheet(
         cell.alignment = { vertical: 'middle', horizontal: 'left' };
       }
     });
+
+    // คอลัมน์ซ่อน N..Q สำหรับ COUNTIFS/SUMIFS ที่แม่นยำ
+    ws.getCell(rowIndex, 14).value = `K:${colorText}`;
+    ws.getCell(rowIndex, 15).value = `K:${thickText}`;
+    ws.getCell(rowIndex, 16).value = `K:${coilText}`;
+    ws.getCell(rowIndex, 17).value = `K:${soText}`;
+
     rowIndex++;
   });
 
+  const searchEndRow = Math.max(firstDataRow, rowIndex - 1);
+
   if (sorted.length > 0) {
-    const startRow = 5;
+    const startRow = firstDataRow;
     const endRow = rowIndex - 1;
-    const totalRow = ws.addRow([
+    const totalRow = ws.getRow(rowIndex);
+    totalRow.values = [
       `รวมทั้งหมด (${sorted.length} รายการ)`,
       '',
       '',
       '',
       '',
       '',
-      { formula: `SUM(G${startRow}:G${endRow})` },
-      { formula: `SUM(H${startRow}:H${endRow})` },
-      { formula: `SUM(I${startRow}:I${endRow})` },
-      { formula: `SUM(J${startRow}:J${endRow})` },
+      fx(`SUBTOTAL(9,G${startRow}:G${endRow})`),
+      fx(`SUBTOTAL(9,H${startRow}:H${endRow})`),
+      fx(`SUBTOTAL(9,I${startRow}:I${endRow})`),
+      fx(`SUBTOTAL(9,J${startRow}:J${endRow})`),
       '',
       '',
-    ]);
+    ];
     ws.mergeCells(`A${rowIndex}:F${rowIndex}`);
     totalRow.height = 26;
     totalRow.eachCell((cell, colNumber) => {
@@ -842,6 +1204,56 @@ function buildMonthlyProductionSandwichSheet(
       }
     });
   }
+
+  for (let c = 14; c <= 17; c++) {
+    ws.getColumn(c).hidden = true;
+  }
+
+  populateFilterDropdown(ws, ws.getCell('A6'), 19, 'สีคอล์ย', [...colorOpts].sort((a, b) => a.localeCompare(b, 'th')));
+  populateFilterDropdown(
+    ws,
+    ws.getCell('C6'),
+    20,
+    'ความหนา',
+    [...thickOpts].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+  );
+  populateFilterDropdown(
+    ws,
+    ws.getCell('D6'),
+    21,
+    'เบอร์คอล์ย',
+    [...coilOpts].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+  );
+  populateFilterDropdown(
+    ws,
+    ws.getCell('E6'),
+    22,
+    'SO',
+    [...soOpts].sort((a, b) => a.localeCompare(b, 'th', { numeric: true }))
+  );
+
+  const puCriteria = [
+    `N${firstDataRow}:N${searchEndRow},IF($A$6="ทั้งหมด","*","K:"&$A$6)`,
+    `O${firstDataRow}:O${searchEndRow},IF($C$6="ทั้งหมด","*","K:"&$C$6)`,
+    `P${firstDataRow}:P${searchEndRow},IF($D$6="ทั้งหมด","*","K:"&$D$6)`,
+    `Q${firstDataRow}:Q${searchEndRow},IF($E$6="ทั้งหมด","*","K:"&$E$6)`,
+  ].join(',');
+
+  ws.getCell('G6').value = fx(`SUMIFS(G${firstDataRow}:G${searchEndRow},${puCriteria})`);
+  styleSearchResultCell(ws.getCell('G6'), '#,##0.00', 'right');
+
+  ws.getCell('H6').value = fx(`SUMIFS(H${firstDataRow}:H${searchEndRow},${puCriteria})`);
+  styleSearchResultCell(ws.getCell('H6'), '#,##0.00', 'right');
+
+  ws.getCell('I6').value = fx(`SUMIFS(I${firstDataRow}:I${searchEndRow},${puCriteria})`);
+  styleSearchResultCell(ws.getCell('I6'), '#,##0.00', 'right');
+
+  ws.getCell('J6').value = fx(`SUMIFS(J${firstDataRow}:J${searchEndRow},${puCriteria})`);
+  styleSearchResultCell(ws.getCell('J6'), '#,##0.00', 'right');
+
+  ws.getCell('K6').value = fx(`COUNTIFS(${puCriteria})`);
+  styleSearchResultCell(ws.getCell('K6'), '#,##0 "รายการ"', 'center');
+  applyCellBorder(ws.getCell('L6'), 'medium');
 
   autoFitColumns(ws);
 }
@@ -989,7 +1401,7 @@ export function buildUnusedStockSheet(
   const items = buildUnusedStockItems(rolls, filteredRecords, options);
 
   const ws = workbook.addWorksheet('สต็อกไม่มีการเบิกใช้', {
-    views: [{ state: 'frozen', ySplit: 4 }],
+    views: [{ state: 'frozen', ySplit: 8 }],
   });
 
   ws.mergeCells('A1:M1');
@@ -1006,7 +1418,43 @@ export function buildUnusedStockSheet(
   subTitleCell.font = { name: 'Tahoma', size: 10, italic: true, color: { argb: 'FF64748B' } };
   ws.getRow(2).height = 20;
 
-  ws.addRow([]); // Blank line
+  ws.getRow(3).height = 8;
+
+  // ตารางค้นหา / เลือกดูสต็อกไม่มีการเบิกใช้ (แถว 4-6 แยกจากตารางหลัก)
+  styleSearchBanner(
+    ws,
+    'A4:M4',
+    '🔍 ตารางค้นหา / เลือกดูสต็อกไม่มีการเบิกใช้ (คลิกเลือกค่าในช่องสีเหลืองแถวที่ 6 เพื่อดูสรุปผลทันที)',
+    '1E40AF'
+  );
+
+  ws.getRow(5).height = 24;
+  ws.mergeCells('A5:B5');
+  styleSearchLabelCell(ws.getCell('A5'), 'หน้ากว้าง (มม.)');
+  styleSearchLabelCell(ws.getCell('C5'), 'สเปกลอน');
+  styleSearchLabelCell(ws.getCell('D5'), 'ลายท้อง');
+  ws.mergeCells('E5:F5');
+  styleSearchLabelCell(ws.getCell('E5'), 'ล็อต (Lot)');
+  styleSearchLabelCell(ws.getCell('G5'), 'สถานะการเบิกใช้');
+  styleSearchLabelCell(ws.getCell('H5'), 'เมตรเต็มรวม (ม.)', true);
+  styleSearchLabelCell(ws.getCell('I5'), 'คงเหลือรวม (ม.)', true);
+  styleSearchLabelCell(ws.getCell('J5'), 'ใช้ก่อนช่วงนี้ (ม.)', true);
+  ws.mergeCells('K5:L5');
+  styleSearchLabelCell(ws.getCell('K5'), 'สถานะสต๊อก');
+  styleSearchLabelCell(ws.getCell('M5'), 'จำนวนม้วนที่พบ', true);
+
+  ws.getRow(6).height = 24;
+  ws.mergeCells('A6:B6');
+  ws.mergeCells('E6:F6');
+  ws.mergeCells('K6:L6');
+  ['A6', 'C6', 'D6', 'E6', 'G6', 'K6'].forEach((addr) => {
+    styleSearchInputCell(ws.getCell(addr));
+  });
+  applyCellBorder(ws.getCell('B6'), 'medium');
+  applyCellBorder(ws.getCell('F6'), 'medium');
+  applyCellBorder(ws.getCell('L6'), 'medium');
+
+  ws.getRow(7).height = 10;
 
   const headers = [
     'ลำดับ',
@@ -1024,17 +1472,30 @@ export function buildUnusedStockSheet(
     'หมายเหตุ',
   ];
 
-  const headerRow = ws.addRow(headers);
+  const headerRow = ws.getRow(8);
+  headerRow.values = headers;
   styleHeaderRow(headerRow, STYLES.headerBgBlue);
+  ws.autoFilter = 'A8:M8';
 
-  let rowIndex = 5;
-  const firstDataRow = 5;
+  let rowIndex = 9;
+  const firstDataRow = 9;
+
+  const widthOpts: number[] = [];
+  const specOpts: string[] = [];
+  const patternOpts: string[] = [];
+  const lotOpts: string[] = [];
 
   items.forEach((item, idx) => {
     const isCriticalLow = item.remainingMeters <= 50;
     const isLow = !isCriticalLow && item.remainingMeters <= 200;
 
-    const row = ws.addRow([
+    if (item.width > 0) widthOpts.push(item.width);
+    if (item.spec && item.spec !== '-') specOpts.push(item.spec);
+    if (item.pattern) patternOpts.push(item.pattern);
+    if (item.lotNumber) lotOpts.push(item.lotNumber);
+
+    const row = ws.getRow(rowIndex);
+    row.values = [
       idx + 1,
       item.width || '-',
       item.spec,
@@ -1048,7 +1509,7 @@ export function buildUnusedStockSheet(
       item.usageStatusLabel,
       item.stockHealthLabel,
       item.notes,
-    ]);
+    ];
 
     row.height = 22;
     row.eachCell((cell, colNumber) => {
@@ -1107,12 +1568,23 @@ export function buildUnusedStockSheet(
       }
     });
 
+    // คอลัมน์ซ่อน O..T สำหรับสูตร COUNTIFS/SUMIFS
+    ws.getCell(rowIndex, 15).value = Number(item.width) || 0;
+    ws.getCell(rowIndex, 16).value = `K:${item.spec}`;
+    ws.getCell(rowIndex, 17).value = `K:${item.pattern}`;
+    ws.getCell(rowIndex, 18).value = `K:${item.lotNumber}`;
+    ws.getCell(rowIndex, 19).value = `K:${item.usageStatusLabel}`;
+    ws.getCell(rowIndex, 20).value = `K:${item.stockHealthLabel}`;
+
     rowIndex++;
   });
 
+  const searchEndRow = Math.max(firstDataRow, rowIndex - 1);
+
   if (items.length > 0) {
     const lastDataRow = rowIndex - 1;
-    const totalRow = ws.addRow([
+    const totalRow = ws.getRow(rowIndex);
+    totalRow.values = [
       `รวมสต็อกไม่มีการเบิกใช้ (${items.length} ลูก)`,
       '',
       '',
@@ -1120,13 +1592,13 @@ export function buildUnusedStockSheet(
       '',
       '',
       '',
-      { formula: `SUBTOTAL(9,H${firstDataRow}:H${lastDataRow})` },
-      { formula: `SUBTOTAL(9,I${firstDataRow}:I${lastDataRow})` },
-      { formula: `SUBTOTAL(9,J${firstDataRow}:J${lastDataRow})` },
+      fx(`SUBTOTAL(9,H${firstDataRow}:H${lastDataRow})`),
+      fx(`SUBTOTAL(9,I${firstDataRow}:I${lastDataRow})`),
+      fx(`SUBTOTAL(9,J${firstDataRow}:J${lastDataRow})`),
       '',
       '',
       '',
-    ]);
+    ];
 
     ws.mergeCells(`A${rowIndex}:G${rowIndex}`);
     totalRow.height = 26;
@@ -1147,6 +1619,68 @@ export function buildUnusedStockSheet(
       }
     });
   }
+
+  for (let c = 15; c <= 20; c++) {
+    ws.getColumn(c).hidden = true;
+  }
+
+  populateFilterDropdown(
+    ws,
+    ws.getCell('A6'),
+    22,
+    'หน้ากว้าง',
+    [...widthOpts].sort((a, b) => a - b),
+    { isNumeric: true }
+  );
+  populateFilterDropdown(ws, ws.getCell('C6'), 23, 'สเปกลอน', [...specOpts]);
+  populateFilterDropdown(
+    ws,
+    ws.getCell('D6'),
+    24,
+    'ลายท้อง',
+    [...patternOpts].sort((a, b) => {
+      const ra = getPatternSortRank(a);
+      const rb = getPatternSortRank(b);
+      return ra !== rb ? ra - rb : a.localeCompare(b, 'th');
+    })
+  );
+  populateFilterDropdown(
+    ws,
+    ws.getCell('E6'),
+    25,
+    'ล็อต',
+    [...lotOpts].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+  );
+  populateFilterDropdown(ws, ws.getCell('G6'), 26, 'สถานะการเบิกใช้', [
+    'ยังไม่เคยเบิกใช้ (ม้วนเต็ม)',
+    'ไม่มีการเบิกใช้ในช่วงนี้',
+  ]);
+  populateFilterDropdown(ws, ws.getCell('K6'), 27, 'สถานะสต๊อก', [
+    'พร้อมใช้',
+    'เหลือน้อย (<=200 ม.)',
+    'เหลือน้อยมาก (<=50 ม.)',
+  ]);
+
+  const unusedCriteria = [
+    `O${firstDataRow}:O${searchEndRow},IF($A$6="ทั้งหมด",">=-1",$A$6)`,
+    `P${firstDataRow}:P${searchEndRow},IF($C$6="ทั้งหมด","*","K:"&$C$6)`,
+    `Q${firstDataRow}:Q${searchEndRow},IF($D$6="ทั้งหมด","*","K:"&$D$6)`,
+    `R${firstDataRow}:R${searchEndRow},IF($E$6="ทั้งหมด","*","K:"&$E$6)`,
+    `S${firstDataRow}:S${searchEndRow},IF($G$6="ทั้งหมด","*","K:"&$G$6)`,
+    `T${firstDataRow}:T${searchEndRow},IF($K$6="ทั้งหมด","*","K:"&$K$6)`,
+  ].join(',');
+
+  ws.getCell('H6').value = fx(`SUMIFS(H${firstDataRow}:H${searchEndRow},${unusedCriteria})`);
+  styleSearchResultCell(ws.getCell('H6'), '#,##0.00', 'right');
+
+  ws.getCell('I6').value = fx(`SUMIFS(I${firstDataRow}:I${searchEndRow},${unusedCriteria})`);
+  styleSearchResultCell(ws.getCell('I6'), '#,##0.00', 'right');
+
+  ws.getCell('J6').value = fx(`SUMIFS(J${firstDataRow}:J${searchEndRow},${unusedCriteria})`);
+  styleSearchResultCell(ws.getCell('J6'), '#,##0.00', 'right');
+
+  ws.getCell('M6').value = fx(`COUNTIFS(${unusedCriteria})`);
+  styleSearchResultCell(ws.getCell('M6'), '#,##0 "ลูก"', 'center');
 
   autoFitColumns(ws);
 }

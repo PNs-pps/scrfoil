@@ -37,6 +37,7 @@ import {
   normalizeLotRollPart,
 } from '../utils/rollIdentity';
 import { UserMode } from '../utils/auth';
+import { computeRollReservationChain } from '../utils/reservationHelpers';
 import { FoilStatusTube } from './FoilStatusTube';
 import { RollIdentityBadges } from './RollIdentityBadges';
 
@@ -88,6 +89,13 @@ export const SODetailModal: React.FC<SODetailModalProps> = ({
       (l) => l.recordId === record.id || (l.soNumber && l.soNumber === record.soNumber)
     );
   }, [record, auditLogs]);
+
+  const reservationChainEntry = React.useMemo(() => {
+    if (!record || record.cutStatus !== 'reserved') return null;
+    const roll = findMatchingRollForRecord(rolls, record);
+    if (!roll) return null;
+    return computeRollReservationChain(roll, records).byRecordId.get(record.id) ?? null;
+  }, [record, rolls, records]);
 
   // MUST be called unconditionally every render to obey Rules of Hooks
   const panelRef = useModalA11y(Boolean(record), onClose, 'รายละเอียด SO');
@@ -466,21 +474,42 @@ export const SODetailModal: React.FC<SODetailModalProps> = ({
                 </div>
 
                 {/* Remaining Flow */}
-                <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs font-mono flex items-center justify-between">
-                  <div>
-                    <span className="text-slate-400 block text-[10px]">คงเหลือก่อนตัด</span>
-                    <span className="font-bold text-slate-700">
-                      {record.remainingBefore !== undefined ? `${formatMeters(record.remainingBefore)} ม.` : '-'}
-                    </span>
-                  </div>
-                  <div className="text-slate-300 font-sans">➔</div>
-                  <div className="text-right">
-                    <span className="text-slate-400 block text-[10px]">คงเหลือหลังตัด</span>
-                    <span className="font-bold text-emerald-700 text-sm">
-                      {formatMeters(record.remainingAfter)} ม.
-                    </span>
-                  </div>
-                </div>
+                {(() => {
+                  const displayRemBefore = reservationChainEntry
+                    ? reservationChainEntry.remainingBefore
+                    : record.remainingBefore;
+                  const displayRemAfter = reservationChainEntry
+                    ? reservationChainEntry.remainingAfter
+                    : record.remainingAfter;
+                  return (
+                    <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs font-mono space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <span className="text-slate-400 block text-[10px]">
+                            {reservationChainEntry ? 'คงเหลือก่อนตัด (ตามคิวจอง)' : 'คงเหลือก่อนตัด'}
+                          </span>
+                          <span className="font-bold text-slate-700">
+                            {displayRemBefore !== undefined ? `${formatMeters(displayRemBefore)} ม.` : '-'}
+                          </span>
+                        </div>
+                        <div className="text-slate-300 font-sans">➔</div>
+                        <div className="text-right">
+                          <span className="text-slate-400 block text-[10px]">
+                            {reservationChainEntry ? 'คงเหลือหลังตัด (ต่อเนื่อง)' : 'คงเหลือหลังตัด'}
+                          </span>
+                          <span className={`font-bold text-sm ${reservationChainEntry ? 'text-amber-700' : 'text-emerald-700'}`}>
+                            {formatMeters(displayRemAfter)} ม.
+                          </span>
+                        </div>
+                      </div>
+                      {reservationChainEntry && (
+                        <div className="text-[10px] font-sans font-semibold text-amber-800 bg-amber-100/70 px-2 py-0.5 rounded border border-amber-200 text-center">
+                          คิวจองลำดับที่ #{reservationChainEntry.queuePosition} ในม้วนนี้ (คำนวณต่อเนื่องอัตโนมัติ)
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* FOIL ROLL USED SECTION - CLICKABLE TO VIEW FULL ROLL DETAILS */}

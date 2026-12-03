@@ -28,7 +28,7 @@ import {
   ArrowLeft,
   RotateCcw
 } from 'lucide-react';
-import { formatMeters, isRollDepleted, getRollDepletionDate, formatThaiDate } from '../utils/formatters';
+import { formatMeters, isRollDepleted, getRollDepletionDate, formatThaiDate, round2 } from '../utils/formatters';
 import { getRestorableZeroedMeters } from '../utils/rollZeroRestore';
 import { isRecordSpecCompatibleWithRoll } from '../utils/rollIdentity';
 import {
@@ -38,6 +38,7 @@ import {
 } from '../utils/rollHistoryMerge';
 import { cleanupStaleCutHistoryInFirestore, subscribeToRollCutHistory } from '../lib/firebase';
 import { auditRollSOHistory } from '../utils/soHistoryAudit';
+import { computeRollReservationChain } from '../utils/reservationHelpers';
 import { FoilStatusTube } from './FoilStatusTube';
 import { RollIdentityBadges } from './RollIdentityBadges';
 
@@ -129,6 +130,11 @@ export const RollUsageHistoryModal: React.FC<RollUsageHistoryModalProps> = ({
   );
 
   const historyItems: MergedCutHistoryRow[] = mergeResult.items;
+
+  const reservationChain = useMemo(
+    () => (roll ? computeRollReservationChain(roll, effectiveRootRecords) : null),
+    [roll, effectiveRootRecords]
+  );
 
   const timelineAnomaly = useMemo(
     () => detectTimelineAnomalies(historyItems, roll),
@@ -1045,14 +1051,31 @@ export const RollUsageHistoryModal: React.FC<RollUsageHistoryModalProps> = ({
                             })()}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono text-[11px] whitespace-nowrap">
-                            {item.cutStatus === 'reserved' ? (
-                              <div className="text-right">
-                                <span className="text-slate-700 font-bold">{formatMeters(roll.remainingMeters)} ม.</span>
-                                <div className="text-[10px] text-amber-800 font-sans font-medium">
-                                  (ตัดแล้วจะเหลือ {formatMeters(Math.max(0, Number(roll.remainingMeters || 0) - (Number(item.totalDeducted) || (Number(item.cutMeters ?? item.usedMeters ?? 0) + Number(item.ngMeters || 0)))))} ม.)
+                            {item.cutStatus === 'reserved' ? (() => {
+                              const chain = reservationChain?.byRecordId.get(item.id);
+                              const beforeVal = chain ? chain.remainingBefore : Number(roll.remainingMeters || 0);
+                              const deductVal = Number(
+                                item.totalDeducted ??
+                                  ((Number(item.cutMeters ?? item.usedMeters ?? 0)) + Number(item.ngMeters || 0))
+                              );
+                              const afterVal = chain
+                                ? chain.remainingAfter
+                                : Math.max(0, round2(beforeVal - deductVal));
+                              return (
+                                <div className="text-right">
+                                  <div>
+                                    <span className="text-slate-400">{formatMeters(beforeVal)}</span>
+                                    <span className="text-slate-300 mx-1">&rarr;</span>
+                                    <span className="text-amber-900 font-bold">{formatMeters(afterVal)} ม.</span>
+                                  </div>
+                                  <div className="text-[10px] text-amber-800 font-sans font-medium">
+                                    {chain
+                                      ? `คิวจอง #${chain.queuePosition} (ต่อเนื่องในม้วน)`
+                                      : '(ตัดแล้วจะเหลือ)'}
+                                  </div>
                                 </div>
-                              </div>
-                            ) : (
+                              );
+                            })() : (
                               <>
                                 <span className={Number(item.remainingBefore) < -0.01 ? 'text-rose-700 font-bold' : 'text-slate-400'}>
                                   {formatMeters(item.remainingBefore ?? 0)}

@@ -139,32 +139,39 @@ describe('buildMonthlyProductionRollGroups', () => {
     });
     const ws = wb.getWorksheet('การผลิตประจำเดือน (ฟอยล์)')!;
 
-    // Header F4 is ยอดยกมาจากเดือนก่อน (ม.) right before ประเภทงาน / เลขที่ SO
-    expect(ws.getCell('F4').value).toBe('ยอดยกมาจากเดือนก่อน (ม.)');
-    expect(ws.getCell('G4').value).toBe('ประเภทงาน');
-    expect(ws.getCell('H4').value).toBe('เลขที่ SO / งานที่ใช้');
+    // Top Search/Filter Panel (rows 4-6) separated from main table (row 8+)
+    expect(String(ws.getCell('A4').value)).toContain('ตารางค้นหา');
+    expect(ws.getCell('A6').value).toBe('ทั้งหมด');
+    expect(ws.getCell('A6').dataValidation?.type).toBe('list');
+    expect((ws.getCell('J6').value as { formula?: string })?.formula).toContain('SUMIFS(Z9:Z13');
+    expect((ws.getCell('M6').value as { formula?: string })?.formula).toContain('COUNTIFS(');
+
+    // Header F8 is ยอดยกมาจากเดือนก่อน (ม.) right before ประเภทงาน / เลขที่ SO
+    expect(ws.getCell('F8').value).toBe('ยอดยกมาจากเดือนก่อน (ม.)');
+    expect(ws.getCell('G8').value).toBe('ประเภทงาน');
+    expect(ws.getCell('H8').value).toBe('เลขที่ SO / งานที่ใช้');
 
     // Roll 1 (multi) carried forward from Oct: 1500 - 300 = 1200
-    expect(ws.getCell('F5').value).toBe(1200);
+    expect(ws.getCell('F9').value).toBe(1200);
     // Roll 2 (single) received in Nov (2026-11-02) with no prior cuts: carried forward = 0
-    expect(ws.getCell('F8').value).toBe(0);
+    expect(ws.getCell('F12').value).toBe(0);
 
-    // Roll 1 (2 rows: rows 5-6) -> merged vertically on A, B, C, D, E, F, N
+    // Roll 1 (2 rows: rows 9-10) -> merged vertically on A, B, C, D, E, F, N
     ['A', 'B', 'C', 'D', 'E', 'F', 'N'].forEach((col) => {
-      const top = ws.getCell(`${col}5`);
-      const bottom = ws.getCell(`${col}6`);
+      const top = ws.getCell(`${col}9`);
+      const bottom = ws.getCell(`${col}10`);
       expect(top.isMerged).toBe(true);
       expect(bottom.isMerged).toBe(true);
-      expect(bottom.master.address).toBe(`${col}5`);
+      expect(bottom.master.address).toBe(`${col}9`);
     });
-    // Subtotal row 7 merged horizontally A7:G7
-    expect(ws.getCell('A7').isMerged).toBe(true);
-    expect(ws.getCell('G7').master.address).toBe('A7');
-    expect((ws.getCell('J7').value as { formula?: string })?.formula).toBe('SUBTOTAL(9,J5:J6)');
+    // Subtotal row 11 merged horizontally A11:G11
+    expect(ws.getCell('A11').isMerged).toBe(true);
+    expect(ws.getCell('G11').master.address).toBe('A11');
+    expect((ws.getCell('J11').value as { formula?: string })?.formula).toBe('SUBTOTAL(9,J9:J10)');
 
-    // Roll 2 (1 row: row 8) -> NO vertical merge on A8/B8/C8/D8/E8/F8/N8
+    // Roll 2 (1 row: row 12) -> NO vertical merge on A12/B12/C12/D12/E12/F12/N12
     ['A', 'B', 'C', 'D', 'E', 'F', 'N'].forEach((col) => {
-      expect(ws.getCell(`${col}8`).isMerged).toBe(false);
+      expect(ws.getCell(`${col}12`).isMerged).toBe(false);
     });
 
     // Column A stays compact (not stretched by A1:P1 title merge)
@@ -218,14 +225,14 @@ describe('buildMonthlyProductionRollGroups', () => {
     buildMonthlyProductionFoilSheet(wb, rolls, records, '2026-11-01 ถึง 2026-11-30');
     const ws = wb.getWorksheet('การผลิตประจำเดือน (ฟอยล์)')!;
 
-    // Roll 1 (r_zeroed): row 5 data, row 6 subtotal
-    expect((ws.getCell('A5').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFFEE2E2');
-    expect((ws.getCell('P6').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFFECACA');
-    expect(ws.getCell('P6').value).toBe('หมดแล้ว');
+    // Roll 1 (r_zeroed): row 9 data, row 10 subtotal
+    expect((ws.getCell('A9').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFFEE2E2');
+    expect((ws.getCell('P10').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFFECACA');
+    expect(ws.getCell('P10').value).toBe('หมดแล้ว');
 
-    // Roll 2 (r_active): row 7 data, row 8 subtotal
-    expect(ws.getCell('P8').value).toBe('พร้อมใช้');
-    expect((ws.getCell('P8').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFE2E8F0');
+    // Roll 2 (r_active): row 11 data, row 12 subtotal
+    expect(ws.getCell('P12').value).toBe('พร้อมใช้');
+    expect((ws.getCell('P12').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFE2E8F0');
   });
 
   it('เรียงลำดับหน้ากว้างน้อยไปมาก และลายท้องตามลำดับ ขาว -> ดำ -> ไม้อ่อน -> ไม้เข้ม -> เทา -> กลีบบัว', () => {
@@ -301,9 +308,12 @@ describe('buildUnusedStockItems & buildExcelWorkbook', () => {
     });
     const ws = wb.getWorksheet('สต็อกไม่มีการเบิกใช้')!;
     expect(ws).toBeDefined();
-    expect(ws.getCell('D5').value).toBe('ดำ');
-    expect(ws.getCell('D6').value).toBe('ขาว');
-    expect(ws.getCell('D7').value).toBe('กลีบบัว');
+    expect(ws.autoFilter).toBe('A8:M8');
+    expect(ws.getCell('A6').dataValidation?.type).toBe('list');
+    expect((ws.getCell('M6').value as { formula?: string })?.formula).toContain('COUNTIFS(');
+    expect(ws.getCell('D9').value).toBe('ดำ');
+    expect(ws.getCell('D10').value).toBe('ขาว');
+    expect(ws.getCell('D11').value).toBe('กลีบบัว');
   });
 
   it('สร้างชีทฉบับสมบูรณ์ (all_master) เฉพาะ สต็อกไม่มีการเบิกใช้ และ การผลิตประจำเดือน ไม่มีชีทบัญชี/จัดซื้อ', () => {
@@ -379,11 +389,14 @@ describe('buildUnusedStockItems & buildExcelWorkbook', () => {
     ]);
     expect(puOnly.filename).toContain('PU_Sandwich');
     const puWs = puOnly.workbook.getWorksheet('การผลิตประจำเดือน (แซนวิช)')!;
-    expect((puWs.getCell('A5').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFFFFFFF');
-    expect((puWs.getCell('A6').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFF1F5F9');
+    expect(puWs.autoFilter).toBe('A8:L8');
+    expect(puWs.getCell('A6').dataValidation?.type).toBe('list');
+    expect((puWs.getCell('K6').value as { formula?: string })?.formula).toContain('COUNTIFS(');
+    expect((puWs.getCell('A9').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFFFFFFF');
+    expect((puWs.getCell('A10').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFF1F5F9');
   });
 
-  it('แสดงสลับเฉดสีแถวในตารางฟอยล์ให้ง่ายต่อการอ่านแถวยาวทั้งคอลัมน์รายละเอียด', () => {
+  it('แสดงสลับเฉดสีแถวในตารางฟอยล์ให้ง่ายต่อการอ่านแถวยาวทั้งคอลัมน์รายละเอียด และสร้างไฟล์ xlsx สำเร็จ', async () => {
     const rolls: FoilRoll[] = [
       makeRoll({ id: 'r1', width: 830, pattern: 'ขาว', lotNumber: 'L1', rollNumber: '01', remainingMeters: 500 }),
     ];
@@ -397,11 +410,14 @@ describe('buildUnusedStockItems & buildExcelWorkbook', () => {
     buildMonthlyProductionFoilSheet(wb, rolls, records, '2026-11-01 ถึง 2026-11-30');
     const ws = wb.getWorksheet('การผลิตประจำเดือน (ฟอยล์)')!;
 
-    // Row 5 (even) -> white FFFFFFFF, Row 6 (odd) -> Slate-100 FFF1F5F9, Row 7 (even) -> white FFFFFFFF
-    expect((ws.getCell('H5').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFFFFFFF');
-    expect((ws.getCell('H6').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFF1F5F9');
-    expect((ws.getCell('P6').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFF1F5F9');
-    expect((ws.getCell('H7').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFFFFFFF');
+    // Row 9 (even) -> white FFFFFFFF, Row 10 (odd) -> Slate-100 FFF1F5F9, Row 11 (even) -> white FFFFFFFF
+    expect((ws.getCell('H9').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFFFFFFF');
+    expect((ws.getCell('H10').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFF1F5F9');
+    expect((ws.getCell('P10').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFF1F5F9');
+    expect((ws.getCell('H11').fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe('FFFFFFFF');
+
+    const buf = await wb.xlsx.writeBuffer();
+    expect(buf.byteLength).toBeGreaterThan(1000);
   });
 });
 

@@ -42,6 +42,7 @@ import { UserMode } from '../utils/auth';
 import { getPatternStyle } from '../utils/patternStyles';
 import { SODetailModal } from './SODetailModal';
 import { SOReservationHubView } from './SOReservationHubView';
+import { buildReservationChainMap } from '../utils/reservationHelpers';
 
 export type HistoryCategory = 'all' | 'foil' | 'sandwich';
 type SortField = 'date' | 'so' | 'type' | 'details' | 'pattern' | 'side' | 'used' | 'ng' | 'remaining' | 'recorder';
@@ -75,6 +76,7 @@ export interface UnifiedHistoryItem {
   notes?: string;
   createdAt: string;
   cutStatus?: 'completed' | 'reserved' | 'cancelled';
+  reservationQueuePos?: number;
   // Raw references
   rawFoil?: StockCutRecord;
   rawSandwich?: PuSandwichCutRecord;
@@ -200,6 +202,11 @@ export const CuttingHistoryTable: React.FC<CuttingHistoryTableProps> = ({
 
   const safePuRecords = useMemo(() => Array.isArray(puRecords) ? puRecords : [], [puRecords]);
 
+  const reservationChainMap = useMemo(
+    () => buildReservationChainMap(rolls, records),
+    [rolls, records]
+  );
+
   // Combine Foil Records & Sandwich Records into Unified Structure
   const unifiedItems: UnifiedHistoryItem[] = useMemo(() => {
     const list: UnifiedHistoryItem[] = [];
@@ -210,6 +217,9 @@ export const CuttingHistoryTable: React.FC<CuttingHistoryTableProps> = ({
       const patternText = r.pattern || '';
       const sideText = r.isSilverSide ? ' (ท้องเงิน)' : r.isWhiteSide ? ' (ท้องขาว)' : '';
       const details = `ล็อต ${r.lotNumber} #${r.rollNumber} · ${patternText}${sideText} (${r.width}มม.)`;
+      const chainEntry = r.cutStatus === 'reserved' ? reservationChainMap.get(r.id) : undefined;
+      const effectiveRemAfter = chainEntry ? chainEntry.remainingAfter : r.remainingAfter;
+      const effectiveRemBefore = chainEntry ? chainEntry.remainingBefore : r.remainingBefore;
 
       list.push({
         id: `foil_${r.id}`,
@@ -228,14 +238,15 @@ export const CuttingHistoryTable: React.FC<CuttingHistoryTableProps> = ({
         usedValue: Number(r.usedMeters) || 0,
         ngDisplay: r.ngMeters > 0 ? `${formatMeters(r.ngMeters)} ม.` : '—',
         ngValue: Number(r.ngMeters) || 0,
-        remainingDisplay: `${formatMeters(r.remainingAfter)} ม.`,
-        remainingValue: Number(r.remainingAfter) || 0,
-        remainingBeforeDisplay: r.remainingBefore !== undefined ? `${formatMeters(r.remainingBefore)} ม.` : undefined,
-        remainingBeforeValue: r.remainingBefore,
+        remainingDisplay: `${formatMeters(effectiveRemAfter)} ม.`,
+        remainingValue: Number(effectiveRemAfter) || 0,
+        remainingBeforeDisplay: effectiveRemBefore !== undefined ? `${formatMeters(effectiveRemBefore)} ม.` : undefined,
+        remainingBeforeValue: effectiveRemBefore,
         recordedBy: r.recordedBy || '-',
         notes: r.notes,
         createdAt: r.createdAt || '',
         cutStatus: r.cutStatus || 'completed',
+        reservationQueuePos: chainEntry?.queuePosition,
         rawFoil: r,
       });
     });
@@ -269,7 +280,7 @@ export const CuttingHistoryTable: React.FC<CuttingHistoryTableProps> = ({
     });
 
     return list;
-  }, [records, safePuRecords]);
+  }, [records, safePuRecords, reservationChainMap]);
 
   // Filtering
   const filteredItems = useMemo(() => {
@@ -934,7 +945,7 @@ export const CuttingHistoryTable: React.FC<CuttingHistoryTableProps> = ({
                         {item.cutStatus === 'reserved' ? (
                           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-950 border border-amber-300 shadow-2xs">
                             <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
-                            <span>รอตัด</span>
+                            <span>รอตัด{item.reservationQueuePos ? ` #${item.reservationQueuePos}` : ''}</span>
                           </span>
                         ) : item.cutStatus === 'cancelled' ? (
                           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold bg-slate-100 text-slate-600 border border-slate-300">

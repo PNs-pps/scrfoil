@@ -40,6 +40,7 @@ import { TouchNumpad, TouchNumpadTarget, SoToolbarConfig } from './TouchNumpad';
 import { FoilStatusTube } from './FoilStatusTube';
 import { RollIdentityBadges } from './RollIdentityBadges';
 import { loadPendingCuts } from '../utils/pendingCutQueue';
+import { calculateRollReservationMetrics, RollReservationMetrics } from '../utils/reservationHelpers';
 
 interface CutOrderItem {
   id: string;
@@ -406,6 +407,15 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
       });
   }, [rollsFilteredByWidth, filterPattern]);
 
+  // Precompute reservation metrics for all available rolls so dropdown & chaining stay accurate
+  const rollMetricsById = useMemo(() => {
+    const map = new Map<string, RollReservationMetrics>();
+    availableRolls.forEach((r) => {
+      map.set(r.id, calculateRollReservationMetrics(r, existingRecords));
+    });
+    return map;
+  }, [availableRolls, existingRecords]);
+
   // Current selected roll: always resolves to selectedFoilId if valid, or preselectedRollId, or candidate roll
   const currentRoll = useMemo(() => {
     if (selectedFoilId) {
@@ -416,8 +426,19 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
       const found = availableRolls.find(r => r.id === preselectedRollId);
       if (found) return found;
     }
-    return candidateRolls.find(r => r.remainingMeters > 0) || candidateRolls[0] || availableRolls[0] || null;
-  }, [selectedFoilId, preselectedRollId, availableRolls, candidateRolls]);
+    return (
+      candidateRolls.find((r) => {
+        const m = rollMetricsById.get(r.id);
+        return productionMode === 'reservation'
+          ? (m ? m.projectedRemainingMeters > 0 : r.remainingMeters > 0)
+          : r.remainingMeters > 0;
+      }) ||
+      candidateRolls.find(r => r.remainingMeters > 0) ||
+      candidateRolls[0] ||
+      availableRolls[0] ||
+      null
+    );
+  }, [selectedFoilId, preselectedRollId, availableRolls, candidateRolls, rollMetricsById, productionMode]);
 
   // Ensure current roll is always included in the roll dropdown options
   const displayedRolls = useMemo(() => {
@@ -446,7 +467,15 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
       setFilterPattern(nextPattern);
     }
     const eligibleRolls = matchingRolls.filter(r => nextPattern === 'all' || normalizePattern(r.pattern) === normalizePattern(nextPattern));
-    const firstActive = eligibleRolls.find(r => r.remainingMeters > 0) || eligibleRolls[0];
+    const firstActive =
+      eligibleRolls.find((r) => {
+        const m = rollMetricsById.get(r.id);
+        return productionMode === 'reservation'
+          ? (m ? m.projectedRemainingMeters > 0 : r.remainingMeters > 0)
+          : r.remainingMeters > 0;
+      }) ||
+      eligibleRolls.find(r => r.remainingMeters > 0) ||
+      eligibleRolls[0];
     if (firstActive) {
       setSelectedFoilId(firstActive.id);
     }
@@ -455,7 +484,15 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
   const handlePatternChange = (newPattern: string) => {
     setFilterPattern(newPattern);
     const eligibleRolls = rollsFilteredByWidth.filter(r => newPattern === 'all' || normalizePattern(r.pattern) === normalizePattern(newPattern));
-    const firstActive = eligibleRolls.find(r => r.remainingMeters > 0) || eligibleRolls[0];
+    const firstActive =
+      eligibleRolls.find((r) => {
+        const m = rollMetricsById.get(r.id);
+        return productionMode === 'reservation'
+          ? (m ? m.projectedRemainingMeters > 0 : r.remainingMeters > 0)
+          : r.remainingMeters > 0;
+      }) ||
+      eligibleRolls.find(r => r.remainingMeters > 0) ||
+      eligibleRolls[0];
     if (firstActive) {
       setSelectedFoilId(firstActive.id);
     }
@@ -492,8 +529,15 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
     }
   }, [orders]);
 
-  // Calculation logic
-  const remainingBefore = currentRoll ? currentRoll.remainingMeters : 0;
+  // Calculation logic:
+  // - โหมดตัดทันที: เริ่มจากยอดคงเหลือจริงของม้วน (physicalRemaining)
+  // - โหมดจองรอตัด: เริ่มต่อเนื่องต่อท้ายคิวจองเดิมที่มีอยู่ในม้วน (projectedRemainingBefore = physicalRemaining - existingReservedMeters)
+  const currentRollMetrics = currentRoll ? rollMetricsById.get(currentRoll.id) : undefined;
+  const physicalRemaining = currentRoll ? round2(Math.max(0, Number(currentRoll.remainingMeters || 0))) : 0;
+  const existingReservedMeters = currentRollMetrics ? currentRollMetrics.reservedMeters : 0;
+  const existingReservedCount = currentRollMetrics ? currentRollMetrics.reservedCount : 0;
+  const projectedRemainingBefore = Math.max(0, round2(physicalRemaining - existingReservedMeters));
+  const remainingBefore = productionMode === 'reservation' ? projectedRemainingBefore : physicalRemaining;
 
   const orderCalculations = orders.map((order) => {
     const rawUsed = parseFloat(order.usedMeters);
@@ -654,52 +698,11 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
     // Save operator to recent list
     saveRecentOperator(recordedBy.trim());
 
-    // Build batch records with progressive remaining balances
-    let currentBalance = remainingBefore;
-    const batchRecords: Omit<StockCutRecord, 'id' | 'createdAt'>[] = [];
-
-    for (let i = 0; i < orders.length; i++) {
-      const ord = orders[i];
-      const calc = orderCalculations[i];
-      const remBeforeThis = currentBalance;
-      const remAfterThis = Math.max(0, round2(remBeforeThis - calc.total));
-      currentBalance = remAfterThis;
-
-      const roundText = (ord.productionRound || '').trim();
-      let parsedRound: number | undefined;
-      const roundMatch = roundText.match(/\d+/);
-      if (roundMatch) parsedRound = parseInt(roundMatch[0], 10);
-
-      batchRecords.push({
-        foilId: currentRoll.id,
-        lotNumber: currentRoll.lotNumber,
-        rollNumber: currentRoll.rollNumber,
-        width: currentRoll.width,
-        pattern: currentRoll.pattern,
-        isSilverSide: !!ord.isSilverSide,
-        isWhiteSide: !!ord.isWhiteSide,
-        soNumber: calc.identifier,
-        cutType: ord.cutType,
-        cutStatus: productionMode === 'reservation' ? 'reserved' : 'completed',
-        nonSoReason: ord.cutType === 'non_so' ? (ord.notes.trim() || calc.identifier) : '',
-        productionRound: ord.cutType === 'so' && roundText ? roundText : undefined,
-        roundNumber: ord.cutType === 'so' ? parsedRound : undefined,
-        usedMeters: Math.abs(calc.numUsed),
-        ngMeters: Math.abs(calc.numNg),
-        ngHeadTailMeters: Math.abs(calc.numNg),
-        totalDeducted: Math.abs(calc.total),
-        remainingBefore: Math.max(0, remBeforeThis),
-        remainingAfter: Math.max(0, remAfterThis),
-        usageDate: usageDate || today,
-        recordedDate: recordedDate || today,
-        recordedBy: recordedBy.trim(),
-        notes: ord.notes.trim(),
-      });
-    }
-
     setIsSubmitting(true);
     setShowConfirmSummary(false);
     try {
+      let effectiveStartBalance = remainingBefore;
+
       // เช็คยอด server อีกครั้งก่อน commit เฉพาะเมื่อต่อเน็ตอยู่ (พร้อม timeout 1.2 วินาที กันค้าง)
       const isOnline = typeof navigator === 'undefined' || navigator.onLine;
       if (currentRoll && isOnline) {
@@ -709,23 +712,79 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
             new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
           ]);
           if (fresh) {
-            const serverRem = round2(Number(fresh.remainingMeters || 0));
+            const serverRem = round2(Math.max(0, Number(fresh.remainingMeters || 0)));
+            const serverAvailable =
+              productionMode === 'reservation'
+                ? Math.max(0, round2(serverRem - existingReservedMeters))
+                : serverRem;
             const need = round2(
-              batchRecords.reduce((s, r) => s + Math.abs(Number(r.totalDeducted) || 0), 0)
+              orderCalculations.reduce((s, c) => s + Math.abs(Number(c.total) || 0), 0)
             );
-            if (need > serverRem + 0.05) {
+            if (need > serverAvailable + 0.05) {
+              if (productionMode === 'reservation' && existingReservedMeters > 0) {
+                throw new Error(
+                  `สต๊อกว่างไม่พอจอง! ม้วนนี้เหลือจริงบนเซิร์ฟเวอร์ ${formatMeters(serverRem)} ม. (จองค้างไว้แล้ว ${formatMeters(existingReservedMeters)} ม. · เหลือว่าง ${formatMeters(serverAvailable)} ม.) แต่ระบุจอง ${formatMeters(need)} ม.`
+                );
+              }
               throw new Error(
                 `สต๊อกไม่พอ! ยอดล่าสุดบนเซิร์ฟเวอร์เหลือ ${formatMeters(serverRem)} ม. แต่ต้องใช้ ${formatMeters(need)} ม. (อาจมีเครื่องอื่นตัดไปแล้ว)`
               );
             }
+            effectiveStartBalance = serverAvailable;
             if (onRollRefreshed) onRollRefreshed(fresh);
           }
         } catch (fetchErr: any) {
-          if (fetchErr?.message?.includes('สต๊อกไม่พอ')) {
+          if (
+            fetchErr?.message?.includes('สต๊อกไม่พอ') ||
+            fetchErr?.message?.includes('สต๊อกว่างไม่พอจอง')
+          ) {
             throw fetchErr;
           }
           // ถ้าเป็น network error หรือ timeout ให้ข้ามไปตัดแบบ offline ได้ทันที
         }
+      }
+
+      // Build batch records with progressive remaining balances anchored to effectiveStartBalance
+      let currentBalance = effectiveStartBalance;
+      const batchRecords: Omit<StockCutRecord, 'id' | 'createdAt'>[] = [];
+
+      for (let i = 0; i < orders.length; i++) {
+        const ord = orders[i];
+        const calc = orderCalculations[i];
+        const remBeforeThis = currentBalance;
+        const remAfterThis = Math.max(0, round2(remBeforeThis - calc.total));
+        currentBalance = remAfterThis;
+
+        const roundText = (ord.productionRound || '').trim();
+        let parsedRound: number | undefined;
+        const roundMatch = roundText.match(/\d+/);
+        if (roundMatch) parsedRound = parseInt(roundMatch[0], 10);
+
+        batchRecords.push({
+          foilId: currentRoll.id,
+          lotNumber: currentRoll.lotNumber,
+          rollNumber: currentRoll.rollNumber,
+          width: currentRoll.width,
+          pattern: currentRoll.pattern,
+          isSilverSide: !!ord.isSilverSide,
+          isWhiteSide: !!ord.isWhiteSide,
+          soNumber: calc.identifier,
+          cutType: ord.cutType,
+          cutStatus: productionMode === 'reservation' ? 'reserved' : 'completed',
+          nonSoReason: ord.cutType === 'non_so' ? (ord.notes.trim() || calc.identifier) : '',
+          productionRound: ord.cutType === 'so' && roundText ? roundText : undefined,
+          roundNumber: ord.cutType === 'so' ? parsedRound : undefined,
+          usedMeters: Math.abs(calc.numUsed),
+          ngMeters: Math.abs(calc.numNg),
+          ngHeadTailMeters: Math.abs(calc.numNg),
+          totalDeducted: Math.abs(calc.total),
+          remainingBefore: Math.max(0, remBeforeThis),
+          remainingAfter: Math.max(0, remAfterThis),
+          usageDate: usageDate || today,
+          recordedDate: recordedDate || today,
+          recordedBy: recordedBy.trim(),
+          notes: ord.notes.trim(),
+        });
       }
 
       if (onConfirmCutBatch) {
@@ -866,18 +925,24 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
           new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
         ]);
         if (fresh) {
-          const localRem = round2(Number(currentRoll.remainingMeters || 0));
-          const serverRem = round2(Number(fresh.remainingMeters || 0));
+          const localRem = round2(Math.max(0, Number(currentRoll.remainingMeters || 0)));
+          const serverRem = round2(Math.max(0, Number(fresh.remainingMeters || 0)));
+          const serverAvailable =
+            productionMode === 'reservation'
+              ? Math.max(0, round2(serverRem - existingReservedMeters))
+              : serverRem;
           if (Math.abs(localRem - serverRem) > 0.05) {
             setStockSyncNote(
               `ยอดคงเหลือบนเซิร์ฟเวอร์อัปเดตเป็น ${formatMeters(serverRem)} ม. (หน้าจอเคยแสดง ${formatMeters(localRem)} ม. — อาจมีเครื่องอื่นตัดม้วนนี้ไปแล้ว)`
             );
           }
           if (onRollRefreshed) onRollRefreshed(fresh);
-          // ถ้าตัดเกินยอด server แล้ว ห้ามเปิดยืนยัน
-          if (totalDeductedAll > serverRem + 0.05) {
+          // ถ้าตัดเกินยอดว่างหลังหักจองบน server แล้ว ห้ามเปิดยืนยัน
+          if (totalDeductedAll > serverAvailable + 0.05) {
             setError(
-              `สต๊อกไม่พอตามยอดล่าสุดบนเซิร์ฟเวอร์ (เหลือ ${formatMeters(serverRem)} ม. แต่ระบุตัด ${formatMeters(totalDeductedAll)} ม.) กรุณาลดจำนวนแล้วลองใหม่`
+              productionMode === 'reservation' && existingReservedMeters > 0
+                ? `สต๊อกว่างไม่พอจองตามยอดล่าสุดบนเซิร์ฟเวอร์ (เหลือจริง ${formatMeters(serverRem)} ม. - จองค้างแล้ว ${formatMeters(existingReservedMeters)} ม. = เหลือว่าง ${formatMeters(serverAvailable)} ม. แต่ระบุ ${formatMeters(totalDeductedAll)} ม.) กรุณาลดจำนวนหรือเลือกม้วนอื่น`
+                : `สต๊อกไม่พอตามยอดล่าสุดบนเซิร์ฟเวอร์ (เหลือ ${formatMeters(serverRem)} ม. แต่ระบุตัด ${formatMeters(totalDeductedAll)} ม.) กรุณาลดจำนวนแล้วลองใหม่`
             );
             setIsRefreshingStock(false);
             return;
@@ -1089,15 +1154,26 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
                   {displayedRolls.length === 0 ? (
                     <option value="">ไม่มีม้วนฟอยล์ที่ตรงเงื่อนไข</option>
                   ) : (
-                    displayedRolls.map((r) => (
-                      <option 
-                        key={r.id} 
-                        value={r.id}
-                        disabled={r.remainingMeters <= 0}
-                      >
-                        [หน้า {r.width} มม. · ลาย{r.pattern}] ล็อต {r.lotNumber} · เบอร์ #{r.rollNumber} · เหลือ {formatMeters(r.remainingMeters)} ม.{r.isReverseSideOnly ? ' [ใช้เฉพาะอีกด้าน]' : ''}{r.remainingMeters <= 0 ? ' (หมด)' : ''}
-                      </option>
-                    ))
+                    displayedRolls.map((r) => {
+                      const m = rollMetricsById.get(r.id);
+                      const reservedMeters = m?.reservedMeters ?? 0;
+                      const availMeters = m?.projectedRemainingMeters ?? r.remainingMeters;
+                      const isDepleted = r.remainingMeters <= 0;
+                      const isFullyReserved = productionMode === 'reservation' && !isDepleted && availMeters <= 0;
+                      const disabledOption = r.id !== currentRoll?.id && (isDepleted || isFullyReserved);
+                      return (
+                        <option
+                          key={r.id}
+                          value={r.id}
+                          disabled={disabledOption}
+                        >
+                          [หน้า {r.width} มม. · ลาย{r.pattern}] ล็อต {r.lotNumber} · เบอร์ #{r.rollNumber} · เหลือ {formatMeters(r.remainingMeters)} ม.
+                          {reservedMeters > 0 ? ` (จอง ${formatMeters(reservedMeters)} · ว่าง ${formatMeters(availMeters)} ม.)` : ''}
+                          {r.isReverseSideOnly ? ' [ใช้เฉพาะอีกด้าน]' : ''}
+                          {isDepleted ? ' (หมด)' : isFullyReserved ? ' (จองเต็ม)' : ''}
+                        </option>
+                      );
+                    })
                   )}
                 </select>
               </div>
@@ -1780,21 +1856,34 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
           <div className="p-4 bg-slate-900 text-white rounded-xl space-y-3">
             <div className="grid grid-cols-3 gap-2 text-center text-xs">
               <div className="p-2 bg-slate-800 rounded-lg">
-                <span className="text-slate-400 block text-[11px]">ยอดคงเหลือเดิม</span>
+                <span className="text-slate-400 block text-[11px]">
+                  {productionMode === 'reservation' && existingReservedMeters > 0
+                    ? 'คงเหลือว่าง (หลังหักจอง)'
+                    : 'ยอดคงเหลือเดิม'}
+                </span>
                 <span className="font-mono font-bold text-white text-sm">
                   {formatMeters(remainingBefore)} <span className="text-[10px] font-normal text-slate-400">ม.</span>
                 </span>
+                {productionMode === 'reservation' && existingReservedMeters > 0 && (
+                  <span className="block text-[10px] text-amber-300 font-mono mt-0.5">
+                    จริง {formatMeters(physicalRemaining)} - จอง {formatMeters(existingReservedMeters)} ({existingReservedCount} คิว)
+                  </span>
+                )}
               </div>
 
               <div className="p-2 bg-slate-800 rounded-lg">
-                <span className="text-slate-400 block text-[11px]">รวมตัดออก (ใช้+NG)</span>
+                <span className="text-slate-400 block text-[11px]">
+                  {productionMode === 'reservation' ? 'รวมจองเพิ่ม (ใช้+NG)' : 'รวมตัดออก (ใช้+NG)'}
+                </span>
                 <span className="font-mono font-bold text-amber-400 text-sm">
                   -{formatMeters(totalDeductedAll)} <span className="text-[10px] font-normal text-slate-400">ม.</span>
                 </span>
               </div>
 
               <div className={`p-2 rounded-lg ${isOverCut ? 'bg-rose-950 border border-rose-600' : 'bg-slate-800'}`}>
-                <span className="text-slate-400 block text-[11px]">คงเหลือสุทธิ</span>
+                <span className="text-slate-400 block text-[11px]">
+                  {productionMode === 'reservation' ? 'ว่างหลังจองชุดนี้' : 'คงเหลือสุทธิ'}
+                </span>
                 <span className={`font-mono font-bold text-sm ${isOverCut ? 'text-rose-400' : 'text-emerald-400'}`}>
                   {formatMeters(remainingAfter)} <span className="text-[10px] font-normal text-slate-400">ม.</span>
                 </span>
@@ -1806,7 +1895,9 @@ export const CutStockModal: React.FC<CutStockModalProps> = ({
               <div className="p-2.5 bg-rose-900/80 border border-rose-500 text-rose-200 rounded-lg text-xs flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 text-rose-300" />
                 <span className="font-semibold">
-                  ไม่สามารถตัดเกินจำนวนคงเหลือในม้วนได้ (ม้วนนี้เหลือ {formatMeters(remainingBefore)} ม. แต่ระบุตัดรวม {formatMeters(totalDeductedAll)} ม.)
+                  {productionMode === 'reservation' && existingReservedMeters > 0
+                    ? `ไม่สามารถจองเกินยอดว่างหลังหักคิวเดิมได้ (เหลือจริง ${formatMeters(physicalRemaining)} ม. · จองค้างไว้ ${formatMeters(existingReservedMeters)} ม. · ว่าง ${formatMeters(remainingBefore)} ม. แต่ระบุ ${formatMeters(totalDeductedAll)} ม.)`
+                    : `ไม่สามารถตัดเกินจำนวนคงเหลือในม้วนได้ (ม้วนนี้เหลือ ${formatMeters(remainingBefore)} ม. แต่ระบุตัดรวม ${formatMeters(totalDeductedAll)} ม.)`}
                 </span>
               </div>
             )}

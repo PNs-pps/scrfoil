@@ -3463,7 +3463,8 @@ export async function confirmProductionInFirestore(
  */
 export async function reallocateReservationRollInFirestore(
   recordId: string,
-  newRoll: FoilRoll
+  newRoll: FoilRoll,
+  nextBalances?: { remainingBefore: number; remainingAfter: number }
 ): Promise<StockCutRecord> {
   const recordRef = doc(db, RECORDS_COLLECTION, recordId);
   const newRollRef = doc(db, ROLLS_COLLECTION, newRoll.id);
@@ -3481,6 +3482,19 @@ export async function reallocateReservationRollInFirestore(
       tx.get(newRollRef),
     ]);
 
+    const totalDeduct = Math.abs(
+      Number(oldRecord.totalDeducted) || (Number(oldRecord.usedMeters || 0) + Number(oldRecord.ngMeters || 0))
+    );
+    const freshNewRemaining = newRollSnap.exists()
+      ? Math.max(0, round2(Number((newRollSnap.data() as FoilRoll).remainingMeters || 0)))
+      : Math.max(0, round2(Number(newRoll.remainingMeters || 0)));
+    const resolvedBefore = nextBalances
+      ? Math.max(0, round2(nextBalances.remainingBefore))
+      : freshNewRemaining;
+    const resolvedAfter = nextBalances
+      ? Math.max(0, round2(nextBalances.remainingAfter))
+      : Math.max(0, round2(resolvedBefore - totalDeduct));
+
     const updatedRec: StockCutRecord = {
       ...oldRecord,
       foilId: newRoll.id,
@@ -3488,6 +3502,8 @@ export async function reallocateReservationRollInFirestore(
       rollNumber: newRoll.rollNumber,
       width: newRoll.width,
       pattern: newRoll.pattern,
+      remainingBefore: resolvedBefore,
+      remainingAfter: resolvedAfter,
       reallocatedFromRollId: prevRollId,
       reallocatedAt: new Date().toISOString(),
     };

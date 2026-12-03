@@ -170,6 +170,7 @@ import { summarizeBatch, BatchWriteOutcome } from './utils/batchReconcile';
 import { formatMeters, round2 } from './utils/formatters';
 import { checkStockIntegrity, shouldRunAutoCheck, markAutoCheckRun, getCheckState, IntegrityMismatch } from './utils/integrityCheck';
 import { reservedMetersOfRoll } from './utils/rollAggregates';
+import { calculateRollReservationMetrics, getReservationDeductedMeters } from './utils/reservationHelpers';
 import { playFeedback } from './utils/feedback';
 import { SOAuditHubView } from './components/SOAuditHubView';
 import { SOReservationHubView } from './components/SOReservationHubView';
@@ -2405,7 +2406,18 @@ export default function App() {
         showToast('ไม่พบข้อมูล SO หรือม้วนฟอยล์ปลายทาง', 'error');
         return;
       }
-      const updatedRecord = await reallocateReservationRollInFirestore(recordId, newRoll);
+      const targetMetrics = calculateRollReservationMetrics(
+        newRoll,
+        records.filter((r) => r.id !== recordId)
+      );
+      const totalDeduct = getReservationDeductedMeters(record);
+      const nextRemainingBefore = targetMetrics.projectedRemainingMeters;
+      const nextRemainingAfter = Math.max(0, round2(nextRemainingBefore - totalDeduct));
+
+      const updatedRecord = await reallocateReservationRollInFirestore(recordId, newRoll, {
+        remainingBefore: nextRemainingBefore,
+        remainingAfter: nextRemainingAfter,
+      });
       
       setRecords((prev) => {
         const next = prev.map((r) => (r.id === updatedRecord.id ? updatedRecord : r));
