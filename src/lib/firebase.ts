@@ -70,6 +70,11 @@ import {
   normalizeLotRollPart,
   normalizePatternForMatch,
 } from '../utils/rollIdentity';
+import {
+  canRelocateCompletedCut,
+  CompletedCutRelocationSimulationSuccess,
+  simulateCompletedCutRelocation,
+} from '../utils/rollRelocation';
 
 export enum OperationType {
   CREATE = 'create',
@@ -2425,7 +2430,8 @@ export function subscribeToPuSandwichCuts(
           .map((change) => change.doc.id);
         const items: PuSandwichCutRecord[] = [];
         snapshot.forEach((docSnap) => {
-          items.push(docSnap.data() as PuSandwichCutRecord);
+          const data = docSnap.data() as Partial<PuSandwichCutRecord>;
+          items.push({ ...data, id: data.id || docSnap.id } as PuSandwichCutRecord);
         });
         items.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
         callback(items, removedIds);
@@ -3474,6 +3480,11 @@ export async function reallocateReservationRollInFirestore(
       throw new Error('ไม่พบรายการ SO นี้ในระบบ');
     }
     const oldRecord = recordSnap.data() as StockCutRecord;
+    if (oldRecord.cutStatus !== 'reserved') {
+      throw new Error(
+        'รายการนี้ไม่ใช่สถานะจองรอตัด (อาจตัดจริงหรือยกเลิกแล้ว) — กรุณาใช้ฟังก์ชันย้ายใบตัดจริงเฉพาะ Admin'
+      );
+    }
     const prevRollId = oldRecord.foilId;
     const oldRollRef = doc(db, ROLLS_COLLECTION, prevRollId);
 
@@ -3593,6 +3604,231 @@ export async function reallocateReservationRollInFirestore(
 
   markLocalWrite([recordId, newRoll.id, ...(oldRollId ? [oldRollId] : [])]);
   return updatedRecord;
+}
+
+export interface RelocateCompletedCutResult {
+  movedRecord: StockCutRecord;
+  sourceRollBefore: FoilRoll;
+  sourceRollAfter: FoilRoll;
+  targetRollBefore: FoilRoll;
+  targetRollAfter: FoilRoll;
+  sourceUpdatedRecords: StockCutRecord[];
+  targetUpdatedRecords: StockCutRecord[];
+  crossSpec: boolean;
+  wasSourceRestoredFromDepleted: boolean;
+  targetBecameDepleted: boolean;
+}
+
+/**
+ * ย้ายใบตัดสต๊อกจริง (Completed Cut) ที่ลงผิดม้วนไปยังม้วนที่ถูกต้องแบบ Atomic Transaction
+ * - ดึงข้อมูลล่าสุดของม้วนต้นทาง ม้วนปลายทาง และใบตัดทั้งหมดของทั้ง 2 ม้วนจาก Server ก่อน
+ * - ถอดใบตัดออกจากม้วนต้นทาง และแทรกเข้าม้วนปลายทางตามลำดับเวลาจริง
+ * - คำนวณสายโซ่ remainingBefore -> remainingAfter และยอดสะสมของทั้ง 2 ม้วนใหม่ทั้งหมด
+ * - หากม้วนต้นทางเคยหมดสต๊อกและมียอดคืน > 0 จะปลดสถานะกลับเป็น active อัตโนมัติ
+ */
+export async function relocateCompletedCutRollInFirestore(params: {
+  recordId: string;
+  targetRollId: string;
+  reason: string;
+  allowCrossSpec?: boolean;
+  actorEmail?: string;
+}): Promise<RelocateCompletedCutResult> {
+  const { recordId, targetRollId, reason, allowCrossSpec = false, actorEmail = 'Admin' } = params;
+
+  if (!recordId || !targetRollId) {
+    throw new Error('ข้อมูลใบตัดหรือม้วนปลายทางไม่ครบถ้วน');
+  }
+  const trimmedReason = String(reason || '').trim();
+  if (!trimmedReason) {
+    throw new Error('กรุณาระบุเหตุผลในการย้ายใบตัดสต๊อกจริง');
+  }
+
+  const recordRef = doc(db, RECORDS_COLLECTION, recordId);
+  const earlyRecordSnap = await getDocFromServer(recordRef);
+  if (!earlyRecordSnap.exists()) {
+    throw new Error('ไม่พบรายการตัดสต๊อกนี้บนฐานข้อมูลกลาง');
+  }
+  const earlyRecord = { ...(earlyRecordSnap.data() as StockCutRecord), id: earlyRecordSnap.id };
+
+  const eligibility = canRelocateCompletedCut(earlyRecord);
+  if (!eligibility.allowed) {
+    throw new Error(eligibility.reason || 'ไม่สามารถย้ายรายการตัดสต๊อกนี้ได้');
+  }
+
+  const sourceRollId = earlyRecord.foilId;
+  if (!sourceRollId) {
+    throw new Error('ไม่พบรหัสม้วนต้นทางในใบตัดสต๊อกนี้');
+  }
+  if (sourceRollId === targetRollId) {
+    throw new Error('ม้วนปลายทางต้องไม่ใช่ม้วนเดียวกับม้วนเดิม');
+  }
+
+  const sourceRollRef = doc(db, ROLLS_COLLECTION, sourceRollId);
+  const targetRollRef = doc(db, ROLLS_COLLECTION, targetRollId);
+
+  const [earlySourceRollSnap, earlyTargetRollSnap] = await Promise.all([
+    getDocFromServer(sourceRollRef),
+    getDocFromServer(targetRollRef),
+  ]);
+
+  if (!earlySourceRollSnap.exists()) {
+    throw new Error('ไม่พบข้อมูลม้วนต้นทางบนฐานข้อมูลกลาง');
+  }
+  if (!earlyTargetRollSnap.exists()) {
+    throw new Error('ไม่พบข้อมูลม้วนปลายทางบนฐานข้อมูลกลาง');
+  }
+
+  const earlySourceRoll = earlySourceRollSnap.data() as FoilRoll;
+  const earlyTargetRoll = earlyTargetRollSnap.data() as FoilRoll;
+
+  const [earlySourceRecords, earlyTargetRecords] = await Promise.all([
+    fetchCutRecordsForRollFromServer(sourceRollId, {
+      lotNumber: earlySourceRoll.lotNumber,
+      rollNumber: earlySourceRoll.rollNumber,
+      width: earlySourceRoll.width,
+      pattern: earlySourceRoll.pattern,
+    }),
+    fetchCutRecordsForRollFromServer(targetRollId, {
+      lotNumber: earlyTargetRoll.lotNumber,
+      rollNumber: earlyTargetRoll.rollNumber,
+      width: earlyTargetRoll.width,
+      pattern: earlyTargetRoll.pattern,
+    }),
+  ]);
+
+  const sourceRecIds = Array.from(new Set([recordId, ...earlySourceRecords.map((r) => r.id)]));
+  const targetRecIds = Array.from(
+    new Set(earlyTargetRecords.map((r) => r.id).filter((id) => id !== recordId))
+  );
+
+  const sourceRecRefs = sourceRecIds.map((id) => doc(db, RECORDS_COLLECTION, id));
+  const targetRecRefs = targetRecIds.map((id) => doc(db, RECORDS_COLLECTION, id));
+
+  const nowIso = new Date().toISOString();
+
+  const txOutcome = await runTransaction(db, async (tx) => {
+    // 1. All reads MUST happen before any writes
+    const [freshRecSnap, freshSourceRollSnap, freshTargetRollSnap, sourceSnaps, targetSnaps] =
+      await Promise.all([
+        tx.get(recordRef),
+        tx.get(sourceRollRef),
+        tx.get(targetRollRef),
+        Promise.all(sourceRecRefs.map((ref) => tx.get(ref))),
+        Promise.all(targetRecRefs.map((ref) => tx.get(ref))),
+      ]);
+
+    if (!freshRecSnap.exists()) {
+      throw new Error('ไม่พบรายการตัดสต๊อกนี้ในระบบ');
+    }
+    if (!freshSourceRollSnap.exists()) {
+      throw new Error('ไม่พบม้วนต้นทางในระบบ');
+    }
+    if (!freshTargetRollSnap.exists()) {
+      throw new Error('ไม่พบม้วนปลายทางในระบบ');
+    }
+
+    const freshRecord = { ...(freshRecSnap.data() as StockCutRecord), id: freshRecSnap.id };
+    const freshSourceRoll = freshSourceRollSnap.data() as FoilRoll;
+    const freshTargetRoll = freshTargetRollSnap.data() as FoilRoll;
+
+    if (freshRecord.foilId !== sourceRollId) {
+      throw new Error('รายการตัดนี้ถูกย้ายไปม้วนอื่นแล้วโดยผู้ใช้อื่น กรุณารีเฟรชและตรวจสอบใหม่');
+    }
+
+    const sourceRecords: StockCutRecord[] = [];
+    sourceSnaps.forEach((snap) => {
+      if (snap.exists()) {
+        sourceRecords.push({ ...(snap.data() as StockCutRecord), id: snap.id });
+      }
+    });
+
+    const targetRecords: StockCutRecord[] = [];
+    targetSnaps.forEach((snap) => {
+      if (snap.exists()) {
+        targetRecords.push({ ...(snap.data() as StockCutRecord), id: snap.id });
+      }
+    });
+
+    const simulation = simulateCompletedCutRelocation({
+      sourceRoll: freshSourceRoll,
+      targetRoll: freshTargetRoll,
+      recordToMove: freshRecord,
+      sourceRollRecords: sourceRecords,
+      targetRollRecords: targetRecords,
+      reason: trimmedReason,
+      allowCrossSpec,
+      reallocatedAt: nowIso,
+      reallocatedBy: actorEmail,
+      requireReason: true,
+    });
+
+    if (!simulation.ok) {
+      throw new Error((simulation as { error: string }).error);
+    }
+
+    const sim = simulation as CompletedCutRelocationSimulationSuccess;
+
+    // 2. Atomic writes: Source roll chain + subcollection cleanup
+    sim.sourceResult.updatedRecords.forEach((updatedRec) => {
+      tx.set(doc(db, RECORDS_COLLECTION, updatedRec.id), sanitizeForFirestore(updatedRec), {
+        merge: true,
+      });
+    });
+    sim.sourceResult.historyItems.forEach((historyItem) => {
+      tx.set(
+        doc(db, ROLLS_COLLECTION, freshSourceRoll.id, 'cut_history', historyItem.id),
+        sanitizeForFirestore(historyItem)
+      );
+      tx.set(
+        doc(db, ROLLS_COLLECTION, freshSourceRoll.id, 'cuts', historyItem.id),
+        sanitizeForFirestore(historyItem)
+      );
+    });
+    tx.delete(doc(db, ROLLS_COLLECTION, freshSourceRoll.id, 'cut_history', recordId));
+    tx.delete(doc(db, ROLLS_COLLECTION, freshSourceRoll.id, 'cuts', recordId));
+    tx.set(sourceRollRef, sanitizeForFirestore(sim.sourceResult.updatedRoll), { merge: true });
+
+    // 3. Atomic writes: Target roll chain + moved record subcollection docs
+    sim.targetResult.updatedRecords.forEach((updatedRec) => {
+      tx.set(doc(db, RECORDS_COLLECTION, updatedRec.id), sanitizeForFirestore(updatedRec), {
+        merge: true,
+      });
+    });
+    sim.targetResult.historyItems.forEach((historyItem) => {
+      tx.set(
+        doc(db, ROLLS_COLLECTION, freshTargetRoll.id, 'cut_history', historyItem.id),
+        sanitizeForFirestore(historyItem)
+      );
+      tx.set(
+        doc(db, ROLLS_COLLECTION, freshTargetRoll.id, 'cuts', historyItem.id),
+        sanitizeForFirestore(historyItem)
+      );
+    });
+    tx.set(targetRollRef, sanitizeForFirestore(sim.targetResult.updatedRoll), { merge: true });
+
+    return {
+      movedRecord: sim.movedRecord,
+      sourceRollBefore: freshSourceRoll,
+      sourceRollAfter: sim.sourceResult.updatedRoll,
+      targetRollBefore: freshTargetRoll,
+      targetRollAfter: sim.targetResult.updatedRoll,
+      sourceUpdatedRecords: sim.sourceResult.updatedRecords,
+      targetUpdatedRecords: sim.targetResult.updatedRecords,
+      crossSpec: sim.crossSpec,
+      wasSourceRestoredFromDepleted: sim.sourceResult.wasRestoredFromDepleted,
+      targetBecameDepleted: sim.targetResult.becameDepleted,
+    } satisfies RelocateCompletedCutResult;
+  });
+
+  markLocalWrite([
+    recordId,
+    sourceRollId,
+    targetRollId,
+    ...txOutcome.sourceUpdatedRecords.map((r) => r.id),
+    ...txOutcome.targetUpdatedRecords.map((r) => r.id),
+  ]);
+
+  return txOutcome;
 }
 
 /**

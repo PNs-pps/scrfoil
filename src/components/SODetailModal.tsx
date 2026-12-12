@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { confirmAction } from '../utils/confirmAction';
 import { useModalA11y } from '../hooks/useModalA11y';
-import { StockCutRecord, FoilRoll, WIDTH_SPECIFICATIONS, SOAuditLogItem } from '../types';
+import { StockCutRecord, FoilRoll, WIDTH_SPECIFICATIONS, SOAuditLogItem, StaffRole } from '../types';
 import { 
   X, 
   ArrowLeft, 
@@ -38,6 +38,7 @@ import {
 } from '../utils/rollIdentity';
 import { UserMode } from '../utils/auth';
 import { computeRollReservationChain } from '../utils/reservationHelpers';
+import { canRelocateCompletedCut } from '../utils/rollRelocation';
 import { FoilStatusTube } from './FoilStatusTube';
 import { RollIdentityBadges } from './RollIdentityBadges';
 
@@ -55,6 +56,7 @@ interface SODetailModalProps {
   onFixRoll?: (rollId: string, expectedRemaining: number, sumUsed?: number, sumNg?: number) => Promise<void> | void;
   onSeparateCrossSpec?: (rollId: string) => Promise<void> | void;
   userMode?: UserMode;
+  accountRole?: StaffRole;
   onRequestUnlock?: () => void;
   auditLogs?: SOAuditLogItem[];
 }
@@ -73,6 +75,7 @@ export const SODetailModal: React.FC<SODetailModalProps> = ({
   onFixRoll,
   onSeparateCrossSpec,
   userMode = 'visitor',
+  accountRole = 'staff',
   onRequestUnlock,
   auditLogs = [],
 }) => {
@@ -548,6 +551,29 @@ export const SODetailModal: React.FC<SODetailModalProps> = ({
                     </div>
                   </div>
                 </button>
+
+                {record.reallocatedFromRollId && (
+                  <div className="p-2.5 rounded-xl bg-amber-50/80 border border-amber-200 text-[11px] text-amber-950 flex items-start gap-2">
+                    <RefreshCw className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold">เคยย้ายข้ามม้วน:</span>{' '}
+                      จากม้วนเดิม{' '}
+                      <span className="font-mono font-semibold">
+                        {record.reallocatedFromLotNumber
+                          ? `ล็อต ${record.reallocatedFromLotNumber} #${record.reallocatedFromRollNumber || '-'}`
+                          : record.reallocatedFromRollId}
+                        {record.reallocatedFromWidth && record.reallocatedFromPattern
+                          ? ` (${record.reallocatedFromWidth} มม. · ${record.reallocatedFromPattern})`
+                          : ''}
+                      </span>
+                      {record.reallocatedReason && (
+                        <div className="text-amber-800 mt-0.5">
+                          เหตุผล: {record.reallocatedReason}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Recorded Info Footer */}
@@ -637,8 +663,8 @@ export const SODetailModal: React.FC<SODetailModalProps> = ({
                   </button>
                 )}
 
-                {/* 2. ปุ่มแก้ไขสำหรับเปลี่ยนฟอยล์ */}
-                {onReallocateRoll && (
+                {/* 2. ปุ่มเปลี่ยนม้วนจอง (สำหรับรายการรอตัด) หรือย้ายลูกฟอยล์ตัดจริง (เฉพาะ Admin) */}
+                {onReallocateRoll && record.cutStatus === 'reserved' && (
                   <button
                     type="button"
                     onClick={() => {
@@ -655,6 +681,28 @@ export const SODetailModal: React.FC<SODetailModalProps> = ({
                     <span>เปลี่ยนฟอยล์</span>
                   </button>
                 )}
+
+                {onReallocateRoll &&
+                  accountRole === 'admin' &&
+                  record.cutStatus !== 'reserved' &&
+                  record.cutStatus !== 'cancelled' &&
+                  canRelocateCompletedCut(record).allowed && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (userMode === 'visitor') {
+                          onRequestUnlock?.();
+                          return;
+                        }
+                        onReallocateRoll(record);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs border border-slate-700 transition-colors cursor-pointer active:scale-95 shadow-xs"
+                      title="ย้ายใบตัดจริงไปม้วนที่ถูกต้อง พร้อมคืนยอดม้วนเดิมและคำนวณสายโซ่ใหม่ (เฉพาะ Admin)"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-amber-300" />
+                      <span>ย้ายลูกฟอยล์ (ตัดจริง)</span>
+                    </button>
+                  )}
 
                 {/* 3. ปุ่มยกเลิกการผลิต */}
                 {onCancelProduction && (

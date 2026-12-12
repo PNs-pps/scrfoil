@@ -1,7 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import { confirmAction } from '../utils/confirmAction';
-import { StockCutRecord, FoilRoll, PuSandwichCutRecord, SOAuditLogItem } from '../types';
+import { StockCutRecord, FoilRoll, PuSandwichCutRecord, SOAuditLogItem, StaffRole } from '../types';
 import { isCountableCut } from '../utils/rollAggregates';
+import { canRelocateCompletedCut } from '../utils/rollRelocation';
 import { 
   Search, 
   Download, 
@@ -99,6 +100,7 @@ interface CuttingHistoryTableProps {
   onSeparateCrossSpec?: (rollId: string) => Promise<void> | void;
   initialCategory?: HistoryCategory;
   userMode?: UserMode;
+  accountRole?: StaffRole;
   onRequestUnlock?: (action?: () => void) => void;
   auditLogs?: SOAuditLogItem[];
   onVerifyRecord?: (record: StockCutRecord) => void;
@@ -122,6 +124,7 @@ export const CuttingHistoryTable: React.FC<CuttingHistoryTableProps> = ({
   onSeparateCrossSpec,
   initialCategory = 'all',
   userMode = 'visitor',
+  accountRole = 'staff',
   onRequestUnlock,
   auditLogs = [],
   onVerifyRecord,
@@ -1178,6 +1181,24 @@ export const CuttingHistoryTable: React.FC<CuttingHistoryTableProps> = ({
                               </button>
                             )}
 
+                            {isFoil &&
+                              item.rawFoil &&
+                              item.cutStatus === 'completed' &&
+                              accountRole === 'admin' &&
+                              onReallocateRoll &&
+                              canRelocateCompletedCut(item.rawFoil).allowed && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    handleActionGuarded(() => onReallocateRoll(item.rawFoil!));
+                                  }}
+                                  title="ย้ายใบตัดจริงไปม้วนที่ถูกต้อง (เฉพาะ Admin)"
+                                  className="p-1.5 rounded-lg text-slate-800 hover:text-white bg-slate-100 hover:bg-slate-900 transition-colors cursor-pointer border border-slate-300"
+                                >
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+
                             {isFoil && item.rawFoil && item.cutStatus === 'reserved' && onCancelProduction && (
                               <button
                                 type="button"
@@ -1660,13 +1681,14 @@ export const CuttingHistoryTable: React.FC<CuttingHistoryTableProps> = ({
       {/* Pop-up Modal: Foil SO Cut Details */}
       {selectedDetailRecord && (
         <SODetailModal
-          record={selectedDetailRecord}
+          record={records.find((r) => r.id === selectedDetailRecord.id) || selectedDetailRecord}
           rolls={rolls || []}
           records={records}
           onClose={() => setSelectedDetailRecord(null)}
           onDeleteRecord={onDeleteRecord}
           onEditRecord={onEditRecord}
           userMode={userMode}
+          accountRole={accountRole}
           onRequestUnlock={onRequestUnlock}
           auditLogs={auditLogs}
           onVerifyRecord={onVerifyRecord}

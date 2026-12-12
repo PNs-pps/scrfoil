@@ -79,14 +79,23 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
     const curr = new Date().getFullYear();
     const ys = new Set<number>([curr, curr - 1, curr + 1]);
     records.forEach((r) => {
-      const d = r.usageDate || r.recordedDate;
+      const d = r.usageDate || r.recordedDate || r.createdAt;
       if (d && d.length >= 4) {
-        const y = parseInt(d.slice(0, 4), 10);
+        let y = parseInt(d.slice(0, 4), 10);
+        if (y >= 2400) y -= 543;
+        if (!Number.isNaN(y) && y > 2000) ys.add(y);
+      }
+    });
+    puRecords.forEach((r) => {
+      const d = r.productionDate || r.createdAt;
+      if (d && d.length >= 4) {
+        let y = parseInt(d.slice(0, 4), 10);
+        if (y >= 2400) y -= 543;
         if (!Number.isNaN(y) && y > 2000) ys.add(y);
       }
     });
     return Array.from(ys).sort((a, b) => b - a);
-  }, [records]);
+  }, [records, puRecords]);
 
   // Compute calculated date range based on preset
   const computedDateRange = useMemo<DateFilterRange>(() => {
@@ -453,6 +462,32 @@ export const ExcelExportModal: React.FC<ExcelExportModalProps> = ({
                 </div>
               </div>
             </div>
+
+            {(reportType === 'pu_sandwich' || reportType === 'all_master') &&
+              previewData.puCount === 0 &&
+              puRecords.length > 0 && (
+                <div className="mt-2.5 p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[11px] text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    ไม่พบรายการ PU Sandwich ในช่วง <strong>"{computedDateRange.label}"</strong> (มีข้อมูลในระบบทั้งหมด {puRecords.length} รายการ)
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setPresetPeriod('lastMonth')}
+                      className="px-2.5 py-1 rounded-md bg-amber-200/80 hover:bg-amber-300 text-amber-950 font-bold transition-colors cursor-pointer"
+                    >
+                      ดูเดือนที่แล้ว
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPresetPeriod('all')}
+                      className="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 text-white font-bold transition-colors cursor-pointer"
+                    >
+                      ดูทั้งหมด
+                    </button>
+                  </div>
+                </div>
+              )}
           </div>
 
           {/* Download Success / Error Notice */}

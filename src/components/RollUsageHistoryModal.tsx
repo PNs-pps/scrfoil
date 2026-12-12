@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useModalA11y } from '../hooks/useModalA11y';
-import { FoilRoll, StockCutRecord, CutHistoryItem } from '../types';
+import { FoilRoll, StockCutRecord, CutHistoryItem, StaffRole } from '../types';
 import { reservedMetersOf } from '../utils/rollAggregates';
+import { canRelocateCompletedCut } from '../utils/rollRelocation';
 import { 
   X, 
   Layers, 
@@ -26,6 +27,7 @@ import {
   ShieldCheck,
   Info,
   ArrowLeft,
+  ArrowLeftRight,
   RotateCcw
 } from 'lucide-react';
 import { formatMeters, isRollDepleted, getRollDepletionDate, formatThaiDate, round2 } from '../utils/formatters';
@@ -57,6 +59,8 @@ interface RollUsageHistoryModalProps {
   onSeparateCrossSpec?: (rollId: string) => Promise<void> | void;
   onToggleZeroOut?: (rollId: string, zeroOut: boolean) => void;
   canEdit?: boolean;
+  accountRole?: StaffRole;
+  onReallocateRoll?: (record: StockCutRecord) => void;
   onOpenFullAudit?: (rollId?: string) => void;
 }
 
@@ -72,6 +76,8 @@ export const RollUsageHistoryModal: React.FC<RollUsageHistoryModalProps> = ({
   onSeparateCrossSpec,
   onToggleZeroOut,
   canEdit = true,
+  accountRole = 'staff',
+  onReallocateRoll,
   onOpenFullAudit,
 }) => {
   const panelRef = useModalA11y(Boolean(roll), onClose, 'ประวัติการใช้งานม้วนฟอยล์');
@@ -906,7 +912,9 @@ export const RollUsageHistoryModal: React.FC<RollUsageHistoryModalProps> = ({
                         <th className="py-2.5 px-3">วันที่ใช้งาน</th>
                         <th className="py-2.5 px-3">ผู้บันทึก</th>
                         <th className="py-2.5 px-3">หมายเหตุ</th>
-                        {onEditCutRecord && <th className="py-2.5 px-3 text-center">จัดการ</th>}
+                        {(onEditCutRecord || onReallocateRoll) && (
+                          <th className="py-2.5 px-3 text-center">จัดการ</th>
+                        )}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -1116,19 +1124,41 @@ export const RollUsageHistoryModal: React.FC<RollUsageHistoryModalProps> = ({
                           <td className="py-2.5 px-3 text-slate-500 max-w-[150px] truncate text-[11px]">
                             {item.notes || (item.nonSoReason ? `เหตุผล: ${item.nonSoReason}` : '-')}
                           </td>
-                          {onEditCutRecord && (
-                            <td className="py-2.5 px-3 text-center">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onClose();
-                                  onEditCutRecord(targetRecord);
-                                }}
-                                title="แก้ไขรายการตัด SO นี้"
-                                className="p-1 rounded text-slate-400 hover:text-amber-700 hover:bg-amber-50 transition-colors cursor-pointer"
-                              >
-                                <Edit2 className="w-3.5 h-3.5" />
-                              </button>
+                          {(onEditCutRecord || onReallocateRoll) && (
+                            <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                              <div className="inline-flex items-center justify-center gap-1">
+                                {onReallocateRoll &&
+                                  (item.cutStatus === 'reserved' ||
+                                    (accountRole === 'admin' &&
+                                      item.cutStatus !== 'cancelled' &&
+                                      canRelocateCompletedCut(targetRecord).allowed)) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onReallocateRoll(targetRecord)}
+                                      title={
+                                        item.cutStatus === 'reserved'
+                                          ? 'สลับเปลี่ยนม้วนจอง'
+                                          : 'ย้ายใบตัดจริงไปม้วนที่ถูกต้อง (เฉพาะ Admin)'
+                                      }
+                                      className="p-1 rounded text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors cursor-pointer"
+                                    >
+                                      <ArrowLeftRight className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                {onEditCutRecord && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onClose();
+                                      onEditCutRecord(targetRecord);
+                                    }}
+                                    title="แก้ไขรายการตัด SO นี้"
+                                    className="p-1 rounded text-slate-400 hover:text-amber-700 hover:bg-amber-50 transition-colors cursor-pointer"
+                                  >
+                                    <Edit2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           )}
                         </tr>

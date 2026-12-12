@@ -35,6 +35,7 @@ import {
 } from './utils/auditLogger';
 import {
   buildChangeLogEntry,
+  buildCompletedCutReallocateChanges,
   buildCutRecordCancelChanges,
   buildCutRecordConfirmChanges,
   buildCutRecordCreateChanges,
@@ -95,6 +96,7 @@ import {
   saveReservationRecordInFirestore,
   confirmProductionInFirestore,
   reallocateReservationRollInFirestore,
+  relocateCompletedCutRollInFirestore,
   cancelProductionInFirestore,
   fetchFoilRollFromServer,
   firebaseConfig,
@@ -174,7 +176,7 @@ import { calculateRollReservationMetrics, getReservationDeductedMeters } from '.
 import { playFeedback } from './utils/feedback';
 import { SOAuditHubView } from './components/SOAuditHubView';
 import { SOReservationHubView } from './components/SOReservationHubView';
-import { ReallocateRollModal } from './components/ReallocateRollModal';
+import { ReallocateRollModal, ReallocateSubmitOptions } from './components/ReallocateRollModal';
 import { CancelProductionModal } from './components/CancelProductionModal';
 import { getRestorableZeroedMeters } from './utils/rollZeroRestore';
 import { buildStrictRollKey, hasExplicitSpecConflict } from './utils/rollIdentity';
@@ -2397,51 +2399,213 @@ export default function App() {
     }
   };
 
-  /** สลับเปลี่ยนม้วนฟอยล์สำหรับ SO (ย้ายการจองไปยังม้วนใหม่) */
-  const handleReallocateRoll = async (recordId: string, newRollId: string) => {
+  /** สลับเปลี่ยนม้วนฟอยล์สำหรับ SO (แยกระหว่างรายการจอง และใบตัดสต๊อกจริงเฉพาะ Admin) */
+  const handleReallocateRoll = async (
+    recordId: string,
+    newRollId: string,
+    options?: ReallocateSubmitOptions
+  ) => {
     try {
-      const record = records.find((r) => r.id === recordId);
+      const record = recordsRef.current.find((r) => r.id === recordId) || records.find((r) => r.id === recordId);
       const newRoll = [...rolls, ...archivedRolls].find((r) => r.id === newRollId);
       if (!record || !newRoll) {
-        showToast('ไม่พบข้อมูล SO หรือม้วนฟอยล์ปลายทาง', 'error');
+        const msg = 'ไม่พบข้อมูล SO หรือม้วนฟอยล์ปลายทาง';
+        showToast(msg, 'error');
+        throw new Error(msg);
+      }
+
+      if (record.cutStatus === 'reserved') {
+        const targetMetrics = calculateRollReservationMetrics(
+          newRoll,
+          records.filter((r) => r.id !== recordId)
+        );
+        const totalDeduct = getReservationDeductedMeters(record);
+        const nextRemainingBefore = targetMetrics.projectedRemainingMeters;
+        const nextRemainingAfter = Math.max(0, round2(nextRemainingBefore - totalDeduct));
+
+        const updatedRecord = await reallocateReservationRollInFirestore(recordId, newRoll, {
+          remainingBefore: nextRemainingBefore,
+          remainingAfter: nextRemainingAfter,
+        });
+
+        commitRecords((prev) => prev.map((r) => (r.id === updatedRecord.id ? updatedRecord : r)));
+
+        if (selectedSODetailRecord && selectedSODetailRecord.id === recordId) {
+          setSelectedSODetailRecord(updatedRecord);
+        }
+
+        emitChangeLog({
+          action: 'REALLOCATE',
+          module: 'foil_cut',
+          targetId: record.id,
+          targetLabel: `ย้ายม้วน SO ${record.soNumber || '-'}`,
+          changes: buildCutRecordReallocateChanges(record, newRoll),
+        });
+
+        setReallocatingRecord(null);
+        showToast(
+          `เปลี่ยนม้วนฟอยล์สำหรับ SO ${record.soNumber} ไปยัง LOT ${newRoll.lotNumber} #${newRoll.rollNumber} เรียบร้อย ✅`,
+          'success'
+        );
         return;
       }
-      const targetMetrics = calculateRollReservationMetrics(
-        newRoll,
-        records.filter((r) => r.id !== recordId)
-      );
-      const totalDeduct = getReservationDeductedMeters(record);
-      const nextRemainingBefore = targetMetrics.projectedRemainingMeters;
-      const nextRemainingAfter = Math.max(0, round2(nextRemainingBefore - totalDeduct));
 
-      const updatedRecord = await reallocateReservationRollInFirestore(recordId, newRoll, {
-        remainingBefore: nextRemainingBefore,
-        remainingAfter: nextRemainingAfter,
-      });
-      
-      setRecords((prev) => {
-        const next = prev.map((r) => (r.id === updatedRecord.id ? updatedRecord : r));
-        saveStoredCutRecords(next);
-        return next;
+      // เส้นทางย้ายใบตัดสต๊อกจริง (Completed Cut Relocation — Admin Only)
+      if (accountRoleRef.current !== 'admin') {
+        const msg = 'จำกัดสิทธิ์เฉพาะ Admin เท่านั้นในการย้ายใบตัดสต๊อกจริงข้ามม้วน';
+        showToast(msg, 'error');
+        throw new Error(msg);
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const msg = 'จำเป็นต้องเชื่อมต่ออินเทอร์เน็ตก่อนย้ายใบตัดสต๊อกจริงข้ามม้วน';
+        showToast(msg, 'error');
+        throw new Error(msg);
+      }
+
+      const trimmedReason = String(options?.reason || '').trim();
+      if (!trimmedReason) {
+        const msg = 'กรุณาระบุเหตุผลในการย้ายใบตัดสต๊อกจริง';
+        showToast(msg, 'error');
+        throw new Error(msg);
+      }
+
+      const actor = currentUserEmail || effectiveEmail || 'Admin';
+      const res = await relocateCompletedCutRollInFirestore({
+        recordId,
+        targetRollId: newRollId,
+        reason: trimmedReason,
+        allowCrossSpec: Boolean(options?.allowCrossSpec),
+        actorEmail: actor,
       });
 
-      if (selectedSODetailRecord && selectedSODetailRecord.id === recordId) {
-        setSelectedSODetailRecord(updatedRecord);
+      const syncRollPosition = (updatedRoll: FoilRoll) => {
+        const isActiveRoll =
+          updatedRoll.status !== 'depleted' &&
+          !updatedRoll.isZeroedOut &&
+          Number(updatedRoll.remainingMeters) > 0;
+
+        if (isActiveRoll) {
+          commitRolls((prev) => {
+            const exists = prev.some((r) => r.id === updatedRoll.id);
+            return exists
+              ? prev.map((r) => (r.id === updatedRoll.id ? updatedRoll : r))
+              : [updatedRoll, ...prev];
+          });
+          updateArchivedRollsState((prev) => prev.filter((r) => r.id !== updatedRoll.id));
+        } else {
+          commitRolls((prev) => prev.filter((r) => r.id !== updatedRoll.id));
+          updateArchivedRollsState((prev) => {
+            const exists = prev.some((r) => r.id === updatedRoll.id);
+            return exists
+              ? prev.map((r) => (r.id === updatedRoll.id ? updatedRoll : r))
+              : [updatedRoll, ...prev];
+          });
+        }
+      };
+
+      syncRollPosition(res.sourceRollAfter);
+      syncRollPosition(res.targetRollAfter);
+
+      const updatedMap = new Map<string, StockCutRecord>();
+      res.sourceUpdatedRecords.forEach((r) => updatedMap.set(r.id, r));
+      res.targetUpdatedRecords.forEach((r) => updatedMap.set(r.id, r));
+
+      commitRecords((prev) => prev.map((r) => updatedMap.get(r.id) || r));
+
+      if (selectedSODetailRecord) {
+        const refreshedDetail = updatedMap.get(selectedSODetailRecord.id);
+        if (refreshedDetail) {
+          setSelectedSODetailRecord(refreshedDetail);
+        }
+      }
+
+      if (detailRoll) {
+        if (detailRoll.id === res.sourceRollAfter.id) {
+          setDetailRoll(res.sourceRollAfter);
+        } else if (detailRoll.id === res.targetRollAfter.id) {
+          setDetailRoll(res.targetRollAfter);
+        }
       }
 
       emitChangeLog({
         action: 'REALLOCATE',
         module: 'foil_cut',
-        targetId: record.id,
-        targetLabel: `ย้ายม้วน SO ${record.soNumber || '-'}`,
-        changes: buildCutRecordReallocateChanges(record, newRoll),
+        targetId: res.movedRecord.id,
+        targetLabel: `ย้ายใบตัดจริง SO ${res.movedRecord.soNumber || '-'} (${res.sourceRollBefore.lotNumber} #${res.sourceRollBefore.rollNumber} → ${res.targetRollAfter.lotNumber} #${res.targetRollAfter.rollNumber})`,
+        reason: trimmedReason,
+        changes: buildCompletedCutReallocateChanges({
+          oldRecord: record,
+          sourceRollBefore: res.sourceRollBefore,
+          sourceRollAfter: res.sourceRollAfter,
+          targetRollBefore: res.targetRollBefore,
+          targetRollAfter: res.targetRollAfter,
+          crossSpec: res.crossSpec,
+          reason: trimmedReason,
+        }),
       });
 
+      const auditItem = buildSOAuditLogItem({
+        recordType: 'foil',
+        recordId: res.movedRecord.id,
+        soNumber: res.movedRecord.soNumber || record.soNumber || '-',
+        operator: actor,
+        reason: trimmedReason,
+        rollInfo: {
+          lotNumber: res.targetRollAfter.lotNumber,
+          rollNumber: res.targetRollAfter.rollNumber,
+          pattern: res.targetRollAfter.pattern,
+        },
+        diffs: [
+          {
+            field: 'foilId',
+            label: 'ย้ายม้วนฟอยล์ (ตัดจริง)',
+            oldValue: `${res.sourceRollBefore.lotNumber} #${res.sourceRollBefore.rollNumber} (${res.sourceRollBefore.width} มม. · ${res.sourceRollBefore.pattern})`,
+            newValue: `${res.targetRollAfter.lotNumber} #${res.targetRollAfter.rollNumber} (${res.targetRollAfter.width} มม. · ${res.targetRollAfter.pattern})`,
+          },
+          {
+            field: 'sourceRemainingMeters',
+            label: `ม้วนเดิม ${res.sourceRollBefore.lotNumber} #${res.sourceRollBefore.rollNumber}`,
+            oldValue: round2(res.sourceRollBefore.remainingMeters),
+            newValue: round2(res.sourceRollAfter.remainingMeters),
+            unit: 'ม.',
+            delta: round2(
+              Number(res.sourceRollAfter.remainingMeters || 0) -
+                Number(res.sourceRollBefore.remainingMeters || 0)
+            ),
+          },
+          {
+            field: 'targetRemainingMeters',
+            label: `ม้วนใหม่ ${res.targetRollAfter.lotNumber} #${res.targetRollAfter.rollNumber}`,
+            oldValue: round2(res.targetRollBefore.remainingMeters),
+            newValue: round2(res.targetRollAfter.remainingMeters),
+            unit: 'ม.',
+            delta: round2(
+              Number(res.targetRollAfter.remainingMeters || 0) -
+                Number(res.targetRollBefore.remainingMeters || 0)
+            ),
+          },
+        ],
+      });
+      setSoAuditLogs((prev) => {
+        const next = [auditItem, ...prev];
+        saveStoredSOAuditLogs(next);
+        return next;
+      });
+      saveSOAuditLogInFirestore(auditItem);
+
       setReallocatingRecord(null);
-      showToast(`เปลี่ยนม้วนฟอยล์สำหรับ SO ${record.soNumber} ไปยัง LOT ${newRoll.lotNumber} #${newRoll.rollNumber} เรียบร้อย ✅`, 'success');
+      const restoreNote = res.wasSourceRestoredFromDepleted
+        ? ' และกู้คืนม้วนเดิมกลับเป็นพร้อมใช้แล้ว'
+        : '';
+      showToast(
+        `ย้ายใบตัดจริง SO ${res.movedRecord.soNumber} ไปยัง ${res.targetRollAfter.lotNumber} #${res.targetRollAfter.rollNumber}${restoreNote} เรียบร้อย ✅`,
+        'success'
+      );
     } catch (err: any) {
       console.error('handleReallocateRoll failed:', err);
-      showToast(`เปลี่ยนม้วนไม่สำเร็จ: ${err?.message || 'เกิดข้อผิดพลาด'}`, 'error');
+      showToast(`ย้ายม้วนไม่สำเร็จ: ${err?.message || 'เกิดข้อผิดพลาด'}`, 'error');
+      throw err;
     }
   };
 
@@ -4345,6 +4509,7 @@ export default function App() {
               setIsPuSandwichModalOpen(true);
             })}
             userMode={userMode}
+            accountRole={accountRole}
             onRequestUnlock={(action) => requireEditorPermission(typeof action === 'function' ? action : () => {})}
             auditLogs={soAuditLogs}
             onVerifyRecord={(rec) => {
@@ -4627,6 +4792,8 @@ export default function App() {
           onSeparateCrossSpec={handleSeparateCrossSpec}
           onToggleZeroOut={(rollId, zeroOut) => requireEditorPermission(() => handleToggleZeroOut(rollId, zeroOut))}
           canEdit={userMode === 'editor'}
+          accountRole={accountRole}
+          onReallocateRoll={(rec) => setReallocatingRecord(rec)}
           onOpenFullAudit={(rollId) => handleOpenSOAudit(rollId)}
         />
       )}
@@ -4815,6 +4982,7 @@ export default function App() {
           onFixRoll={handleFixRoll}
           onSeparateCrossSpec={handleSeparateCrossSpec}
           userMode={userMode}
+          accountRole={accountRole}
           onRequestUnlock={() => requireEditorPermission(() => {})}
           auditLogs={soAuditLogs}
           onVerifyRecord={(rec) => {
@@ -4827,13 +4995,15 @@ export default function App() {
         />
       )}
 
-      {/* Modal สลับเปลี่ยนม้วนฟอยล์สำหรับ SO */}
+      {/* Modal สลับเปลี่ยนม้วนฟอยล์สำหรับ SO / ย้ายใบตัดจริง (Admin Only) */}
       {reallocatingRecord && (
         <ReallocateRollModal
           isOpen={!!reallocatingRecord}
           record={reallocatingRecord}
           availableRolls={[...rolls, ...archivedRolls]}
           existingRecords={records}
+          accountRole={accountRole}
+          actorEmail={currentUserEmail || effectiveEmail || ''}
           onClose={() => setReallocatingRecord(null)}
           onConfirmReallocate={handleReallocateRoll}
         />

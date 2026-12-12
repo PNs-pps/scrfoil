@@ -373,6 +373,100 @@ export function buildCutRecordReallocateChanges(
   ];
 }
 
+export function buildCompletedCutReallocateChanges(params: {
+  oldRecord: StockCutRecord;
+  sourceRollBefore: FoilRoll;
+  sourceRollAfter: FoilRoll;
+  targetRollBefore: FoilRoll;
+  targetRollAfter: FoilRoll;
+  crossSpec: boolean;
+  reason: string;
+}): ChangeLogFieldDiff[] {
+  const {
+    oldRecord,
+    sourceRollBefore,
+    sourceRollAfter,
+    targetRollBefore,
+    targetRollAfter,
+    crossSpec,
+    reason,
+  } = params;
+  const oldRollLabel = `${sourceRollBefore.lotNumber} #${sourceRollBefore.rollNumber} (${sourceRollBefore.width} มม. · ${sourceRollBefore.pattern})`;
+  const newRollLabel = `${targetRollAfter.lotNumber} #${targetRollAfter.rollNumber} (${targetRollAfter.width} มม. · ${targetRollAfter.pattern})`;
+  const diffs: ChangeLogFieldDiff[] = [
+    sanitizeFieldDiff({
+      field: 'foilId',
+      label: 'ย้ายใบตัดจริงข้ามม้วน',
+      changeKind: 'update',
+      oldValue: oldRollLabel,
+      newValue: newRollLabel,
+      delta: null,
+      unit: null,
+    }),
+    sanitizeFieldDiff({
+      field: 'totalDeducted',
+      label: 'ปริมาณตัดจริงที่โอนย้าย',
+      changeKind: 'update',
+      oldValue: round2(oldRecord.totalDeducted),
+      newValue: round2(oldRecord.totalDeducted),
+      delta: null,
+      unit: 'ม.',
+    }),
+    sanitizeFieldDiff({
+      field: 'sourceRemainingMeters',
+      label: `คงเหลือม้วนเดิม (${sourceRollBefore.lotNumber} #${sourceRollBefore.rollNumber})`,
+      changeKind: 'update',
+      oldValue: round2(sourceRollBefore.remainingMeters),
+      newValue: round2(sourceRollAfter.remainingMeters),
+      delta: round2(
+        Number(sourceRollAfter.remainingMeters || 0) - Number(sourceRollBefore.remainingMeters || 0)
+      ),
+      unit: 'ม.',
+    }),
+    sanitizeFieldDiff({
+      field: 'targetRemainingMeters',
+      label: `คงเหลือม้วนใหม่ (${targetRollBefore.lotNumber} #${targetRollBefore.rollNumber})`,
+      changeKind: 'update',
+      oldValue: round2(targetRollBefore.remainingMeters),
+      newValue: round2(targetRollAfter.remainingMeters),
+      delta: round2(
+        Number(targetRollAfter.remainingMeters || 0) - Number(targetRollBefore.remainingMeters || 0)
+      ),
+      unit: 'ม.',
+    }),
+  ];
+
+  if (crossSpec) {
+    diffs.push(
+      sanitizeFieldDiff({
+        field: 'specChange',
+        label: 'การย้ายข้ามสเปก',
+        changeKind: 'update',
+        oldValue: `${oldRecord.width} มม. · ${oldRecord.pattern}`,
+        newValue: `${targetRollAfter.width} มม. · ${targetRollAfter.pattern}`,
+        delta: null,
+        unit: null,
+      })
+    );
+  }
+
+  if (reason && reason.trim()) {
+    diffs.push(
+      sanitizeFieldDiff({
+        field: 'reallocatedReason',
+        label: 'เหตุผลการย้าย',
+        changeKind: 'add',
+        oldValue: null,
+        newValue: reason.trim(),
+        delta: null,
+        unit: null,
+      })
+    );
+  }
+
+  return diffs;
+}
+
 export function buildCutRecordConfirmChanges(
   record: StockCutRecord,
   rollBeforeRemaining?: number,

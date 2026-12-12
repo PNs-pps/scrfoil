@@ -97,6 +97,12 @@ export interface StockCutRecord {
   cancelledBy?: string;      // ผู้กดยกเลิกการผลิต
   cancelReason?: string;     // เหตุผลการยกเลิกการผลิต
   reallocatedFromRollId?: string; // รหัสม้วนเดิมก่อนเปลี่ยนม้วน
+  reallocatedFromLotNumber?: string; // ล็อตม้วนเดิมก่อนย้าย
+  reallocatedFromRollNumber?: string; // เบอร์ม้วนเดิมก่อนย้าย
+  reallocatedFromWidth?: FoilWidth; // หน้ากว้างม้วนเดิมก่อนย้าย
+  reallocatedFromPattern?: FoilPattern; // ลายม้วนเดิมก่อนย้าย
+  reallocatedReason?: string; // เหตุผลการย้ายม้วน
+  reallocatedBy?: string;    // ผู้สั่งย้ายม้วน
   reallocatedAt?: string;    // วันเวลาที่เปลี่ยนม้วนฟอยล์
   createdAt: string;
 }
