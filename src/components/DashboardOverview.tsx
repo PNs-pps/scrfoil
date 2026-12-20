@@ -16,7 +16,8 @@ import {
   Scale,
   TrendingUp,
   Workflow,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Droplets
 } from 'lucide-react';
 import { MonthlyFoilUsageBarChart } from './MonthlyFoilUsageBarChart';
 import { PuSandwichColorBreakdown } from './PuSandwichColorBreakdown';
@@ -45,6 +46,7 @@ interface DashboardOverviewProps {
   lastDoubleBackupTime?: string | null;
   showToast?: (text: string, type?: 'success' | 'info') => void;
   onOpenExcelExport?: () => void;
+  onOpenChemicalCSVExport?: () => void;
 }
 
 export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
@@ -67,6 +69,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
   lastDoubleBackupTime,
   showToast,
   onOpenExcelExport,
+  onOpenChemicalCSVExport,
 }) => {
   const [dashboardTab, setDashboardTab] = useState<'all' | 'foil' | 'sandwich'>('all');
 
@@ -524,38 +527,60 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
         </div>
       </div>
 
-      {/* SECTION: EXCEL REPORT EXPORT ACTION CARD (แสดงอยู่ด้านบนแดชบอร์ดแซนวิชตามคำขอ) */}
-      {onOpenExcelExport && (dashboardTab === 'all' || dashboardTab === 'sandwich') && (
-        <div className="bg-gradient-to-r from-emerald-50/95 via-teal-50/80 to-white rounded-2xl border-2 border-emerald-300 p-4 sm:p-5 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3.5">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
-              <FileSpreadsheet className="w-5 h-5 stroke-[2.2]" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h4 className="font-bold text-slate-900 text-sm sm:text-base">
-                  ส่งออกรายงาน Excel สำเร็จรูป
-                </h4>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
-                  พร้อมใช้งาน
-                </span>
-                <span className="text-[11px] text-slate-500 font-mono hidden sm:inline">
-                  (PU แซนวิช {sandwichStats.count} SO · ฟอยล์ {deduction.used > 0 ? `${formatMeters(deduction.used)} ม.` : `${records.length} SO`})
-                </span>
+      {/* SECTION: SEPARATE EXPORT MENUS (Excel Reports vs Chemical Stock CSV) */}
+      {(onOpenExcelExport || onOpenChemicalCSVExport) && (dashboardTab === 'all' || dashboardTab === 'sandwich') && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          {onOpenExcelExport && (
+            <div className="bg-white rounded-2xl border border-emerald-200 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                  <FileSpreadsheet className="w-5 h-5 stroke-[2.2]" />
+                </div>
+                <div className="min-w-0">
+                  <h4 className="font-bold text-slate-900 text-sm truncate">
+                    ส่งออกรายงาน Excel
+                  </h4>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    รายงานผลิตประจำเดือน ฟอยล์ PU แซนวิช และสต็อกไม่มีเบิกใช้
+                  </p>
+                </div>
               </div>
-              <p className="text-xs text-slate-600 mt-0.5">
-                ส่งออกไฟล์ Excel รายงานการผลิตประจำเดือน สต็อกไม่มีการเบิกใช้ และงาน PU แซนวิชใน 1 คลิก
-              </p>
+              <button
+                type="button"
+                onClick={onOpenExcelExport}
+                className="btn-tactile inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-all cursor-pointer whitespace-nowrap shrink-0 self-stretch sm:self-auto"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                <span>เมนูรายงาน Excel</span>
+              </button>
             </div>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenExcelExport}
-            className="btn-tactile inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm shadow-xs transition-all cursor-pointer whitespace-nowrap self-stretch sm:self-auto justify-center active:scale-95"
-          >
-            <FileSpreadsheet className="w-4 h-4" />
-            <span>เปิดระบบส่งออก Excel</span>
-          </button>
+          )}
+
+          {onOpenChemicalCSVExport && (
+            <div className="bg-white rounded-2xl border border-teal-200 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-teal-700 text-white flex items-center justify-center shrink-0">
+                  <Droplets className="w-5 h-5 stroke-[2.2]" />
+                </div>
+                <div className="min-w-0">
+                  <h4 className="font-bold text-slate-900 text-sm truncate">
+                    ส่งออก CSV ตัดสต็อกน้ำยา
+                  </h4>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    แยกเฉพาะวันที่ผลิต เลขที่ SO และเมตร ไม่รวมลายท้องฟอยล์
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenChemicalCSVExport}
+                className="btn-tactile inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-600 text-white font-bold text-xs transition-all cursor-pointer whitespace-nowrap shrink-0 self-stretch sm:self-auto"
+              >
+                <Droplets className="w-4 h-4" />
+                <span>เมนู CSV น้ำยา</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

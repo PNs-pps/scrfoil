@@ -21,6 +21,7 @@ import {
   Server,
   WifiOff,
   Clock,
+  Droplets,
 } from 'lucide-react';
 import { UserMode } from '../utils/auth';
 
@@ -45,6 +46,7 @@ interface NavbarProps {
   currentUserEmail?: string | null;
   onSignOut?: () => void;
   onOpenExcelExport?: () => void;
+  onOpenChemicalCSVExport?: () => void;
   onOpenFullstackHub?: () => void;
   isOnline?: boolean;
   pendingCutCount?: number;
@@ -72,6 +74,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   currentUserEmail,
   onSignOut,
   onOpenExcelExport,
+  onOpenChemicalCSVExport,
   onOpenFullstackHub,
   isOnline = true,
   pendingCutCount = 0,
@@ -237,6 +240,20 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             )}
 
+            {/* Chemical Stock CSV Menu Button (Separate from Excel Report) */}
+            {onOpenChemicalCSVExport && (
+              <button
+                id="btn-chemical-csv"
+                type="button"
+                onClick={onOpenChemicalCSVExport}
+                title="ส่งออก CSV ตัดสต็อกน้ำยา (เฉพาะ SO และเมตร ไม่รวมท้อง)"
+                className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 border border-teal-300 text-teal-900 text-xs font-bold transition-all cursor-pointer shadow-soft-xs group whitespace-nowrap shrink-0"
+              >
+                <Droplets className="w-3.5 h-3.5 text-teal-700 group-hover:scale-105 transition-transform" />
+                <span className="hidden xs:inline">CSV น้ำยา</span>
+              </button>
+            )}
+
             {/* Excel Report Button — NO .xlsx suffix */}
             {onOpenExcelExport && (
               <button
@@ -244,7 +261,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 type="button"
                 onClick={onOpenExcelExport}
                 title="ส่งออกรายงาน Excel (การผลิตประจำเดือน สต็อกไม่มีการเบิกใช้ และฉบับสมบูรณ์)"
-                className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-900 text-xs font-bold transition-all cursor-pointer shadow-soft-xs group"
+                className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-900 text-xs font-bold transition-all cursor-pointer shadow-soft-xs group whitespace-nowrap shrink-0"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700 group-hover:scale-105 transition-transform" />
                 <span className="hidden xs:inline">รายงาน Excel</span>

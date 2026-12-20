@@ -123,6 +123,7 @@ import { SODetailModal } from './components/SODetailModal';
 import { RollUsageHistoryModal } from './components/RollUsageHistoryModal';
 import { MonthlySummaryModal } from './components/MonthlySummaryModal';
 import { ExcelExportModal } from './components/ExcelExportModal';
+import { ChemicalStockCSVModal } from './components/ChemicalStockCSVModal';
 import { FullstackDataHubModal } from './components/FullstackDataHubModal';
 import { SOBatchImportModal } from './components/SOBatchImportModal';
 import { SettingsBackupView } from './components/SettingsBackupView';
@@ -224,6 +225,7 @@ export default function App() {
   const [puSandwichRecords, setPuSandwichRecords] = useState<PuSandwichCutRecord[]>([]);
   const [isDailyFlowOpen, setIsDailyFlowOpen] = useState(false);
   const [isExcelExportOpen, setIsExcelExportOpen] = useState(false);
+  const [isChemicalCSVOpen, setIsChemicalCSVOpen] = useState(false);
   const [isFullstackModalOpen, setIsFullstackModalOpen] = useState(false);
   const [historyInitialCategory, setHistoryInitialCategory] = useState<'all' | 'foil' | 'sandwich'>('all');
   
@@ -4351,6 +4353,7 @@ export default function App() {
         currentUserEmail={currentUserEmail}
         onSignOut={handleSignOut}
         onOpenExcelExport={() => setIsExcelExportOpen(true)}
+        onOpenChemicalCSVExport={() => setIsChemicalCSVOpen(true)}
         onOpenFullstackHub={() => setIsFullstackModalOpen(true)}
         isOnline={isOnline}
         pendingCutCount={pendingCutCount}
@@ -4442,6 +4445,7 @@ export default function App() {
             lastDoubleBackupTime={lastDoubleBackupTime}
             showToast={showToast}
             onOpenExcelExport={() => setIsExcelExportOpen(true)}
+            onOpenChemicalCSVExport={() => setIsChemicalCSVOpen(true)}
           />
         )}
 
@@ -4833,6 +4837,17 @@ export default function App() {
         rolls={[...rolls, ...archivedRolls]}
         records={records}
         puRecords={puSandwichRecords}
+      />
+
+      {/* Standalone Chemical Stock CSV Export Modal (separate from Excel) */}
+      <ChemicalStockCSVModal
+        isOpen={isChemicalCSVOpen}
+        onClose={() => setIsChemicalCSVOpen(false)}
+        records={records}
+        puRecords={puSandwichRecords}
+        showToast={(msg, type) =>
+          showToast(msg, type === 'error' ? 'error' : type === 'info' ? 'info' : 'success')
+        }
       />
 
       {/* Full-Stack Data Hub Modal */}

@@ -2,6 +2,12 @@ import React, { useState, useMemo, useRef } from 'react';
 import { formatMeters, todayLocalISO } from '../utils/formatters';
 import { isCountableCut } from '../utils/rollAggregates';
 import {
+  buildChemicalStockExportData,
+  ChemicalStockCSVMode,
+  downloadChemicalStockCSV,
+  formatChemicalStockTSV,
+} from '../utils/chemicalStockExport';
+import {
   StockCutRecord,
   FoilRoll,
   PuSandwichCutRecord,
@@ -27,6 +33,8 @@ import {
   Search,
   Plus,
   BarChart3,
+  Download,
+  Droplets,
 } from 'lucide-react';
 import {
   BarChart,
@@ -64,6 +72,13 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [copiedDaily, setCopiedDaily] = useState<boolean>(false);
   const [showCalendar, setShowCalendar] = useState(false);
+  const [showChemicalExport, setShowChemicalExport] = useState(false);
+  const [chemCsvMode, setChemCsvMode] = useState<ChemicalStockCSVMode>('standard');
+  const [chemGroupBySO, setChemGroupBySO] = useState(true);
+  const [chemIncludePu, setChemIncludePu] = useState(true);
+  const [chemIncludeNg, setChemIncludeNg] = useState(false);
+  const [chemIncludeNonSo, setChemIncludeNonSo] = useState(false);
+  const [copiedChemical, setCopiedChemical] = useState(false);
   const flowContainerRef = useRef<HTMLDivElement>(null);
 
   const safePuRecords = useMemo(
@@ -440,6 +455,68 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
     });
   };
 
+  // Data summary for chemical stock deduction (SO + meters, excluding foil pattern)
+  const chemicalSummary = useMemo(
+    () =>
+      buildChemicalStockExportData(records, safePuRecords, {
+        startDate: selectedDate,
+        endDate: selectedDate,
+        groupBySO: chemGroupBySO,
+        includeFoil: true,
+        includePuSandwich: chemIncludePu,
+        includeNgMeters: chemIncludeNg,
+        includeNonSo: chemIncludeNonSo,
+      }),
+    [
+      records,
+      safePuRecords,
+      selectedDate,
+      chemGroupBySO,
+      chemIncludePu,
+      chemIncludeNg,
+      chemIncludeNonSo,
+    ]
+  );
+
+  const handleCopyChemicalTSV = () => {
+    if (chemicalSummary.rows.length === 0) {
+      if (showToast) showToast(`ไม่มีรายการผลิตที่มี SO ในวันที่ ${selectedDate}`, 'info');
+      return;
+    }
+    const tsv = formatChemicalStockTSV(chemicalSummary.rows);
+    navigator.clipboard.writeText(tsv).then(() => {
+      setCopiedChemical(true);
+      setTimeout(() => setCopiedChemical(false), 2500);
+      if (showToast) {
+        showToast(
+          `คัดลอก ${chemicalSummary.rows.length} รายการ (SO + เมตร ไม่รวมท้อง) สำหรับวันที่ ${selectedDate} แล้ว`,
+          'success'
+        );
+      }
+    });
+  };
+
+  const handleDownloadChemicalCSV = () => {
+    if (chemicalSummary.rows.length === 0) {
+      if (showToast) showToast(`ไม่มีรายการผลิตที่มี SO ในวันที่ ${selectedDate}`, 'info');
+      return;
+    }
+    const { filename } = downloadChemicalStockCSV(records, safePuRecords, {
+      startDate: selectedDate,
+      endDate: selectedDate,
+      groupBySO: chemGroupBySO,
+      includeFoil: true,
+      includePuSandwich: chemIncludePu,
+      includeNgMeters: chemIncludeNg,
+      includeNonSo: chemIncludeNonSo,
+      mode: chemCsvMode,
+      includeHeader: true,
+    });
+    if (showToast) {
+      showToast(`ส่งออกไฟล์ CSV: ${filename} เรียบร้อยแล้ว`, 'success');
+    }
+  };
+
   // Calendar matrix for selectedDate
   const calendarMonth = useMemo(() => {
     const base = new Date(selectedDate + 'T12:00:00');
@@ -534,6 +611,20 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
 
             <button
               type="button"
+              onClick={() => setShowChemicalExport((v) => !v)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors border ${
+                showChemicalExport
+                  ? 'bg-teal-700 text-white border-teal-700'
+                  : 'bg-teal-50 hover:bg-teal-100 text-teal-900 border-teal-200'
+              }`}
+              title="ส่งออก CSV เฉพาะ SO และเมตร (ไม่รวมท้อง) เพื่อนำไปตัดสต็อกน้ำยา"
+            >
+              <Droplets className="w-3.5 h-3.5" />
+              <span>CSV ตัดสต็อกน้ำยา</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleCopyDailySummary}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                 copiedDaily
@@ -561,6 +652,239 @@ export const DailyProductionFlow: React.FC<DailyProductionFlowProps> = ({
             )}
           </div>
         </div>
+
+        {/* Collapsible Chemical Stock CSV Export Panel (SO + Meters only, no foil pattern) */}
+        {showChemicalExport && (
+          <div className="pt-3 border-t border-slate-200 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Droplets className="w-4 h-4 text-teal-700 shrink-0" />
+                  <h3 className="text-xs sm:text-sm font-bold text-slate-900">
+                    ส่งออก CSV ตัดสต็อกน้ำยา (SO และเมตร ไม่รวมท้อง)
+                  </h3>
+                  <span className="text-xs font-mono tabular-nums text-slate-500">
+                    · {selectedDate} · {chemicalSummary.uniqueSoCount} SO ·{' '}
+                    {formatMeters(chemicalSummary.totalMeters)} ม.
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  แยกเป็นไฟล์ CSV (UTF-8) เฉพาะเลขที่ SO และจำนวนเมตรผลิต ไม่แยกลายท้อง/ล็อต/เบอร์ม้วน
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCopyChemicalTSV}
+                  disabled={chemicalSummary.rows.length === 0}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors border disabled:opacity-50 disabled:cursor-not-allowed ${
+                    copiedChemical
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-300'
+                  }`}
+                >
+                  {copiedChemical ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 text-teal-700" />
+                  )}
+                  <span>
+                    {copiedChemical ? 'คัดลอก SO + เมตรแล้ว' : 'คัดลอก SO + เมตร'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleDownloadChemicalCSV}
+                  disabled={chemicalSummary.rows.length === 0}
+                  className="px-3.5 py-1.5 rounded-xl bg-teal-700 hover:bg-teal-600 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>ดาวน์โหลด CSV (.csv)</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Export Options */}
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-slate-700 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200">
+              <div className="inline-flex items-center bg-white border border-slate-200 rounded-lg p-0.5 text-[11px] font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setChemCsvMode('standard')}
+                  className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                    chemCsvMode === 'standard'
+                      ? 'bg-teal-700 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  ครบ (5 คอลัมน์)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChemCsvMode('minimal')}
+                  className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                    chemCsvMode === 'minimal'
+                      ? 'bg-teal-700 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  ย่อ (SO + เมตร)
+                </button>
+              </div>
+
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={chemGroupBySO}
+                  onChange={(e) => setChemGroupBySO(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                />
+                <span className="font-medium">รวมยอด SO เดียวกันเป็น 1 แถว</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={chemIncludePu}
+                  onChange={(e) => setChemIncludePu(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                />
+                <span className="font-medium">รวมสาย PU แซนวิชด้วย</span>
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={chemIncludeNg}
+                  onChange={(e) => setChemIncludeNg(e.target.checked)}
+                  className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                />
+                <span className="font-medium">รวมเมตรเสีย (NG)</span>
+              </label>
+
+              {(chemicalSummary.skippedNonSoCount > 0 || chemIncludeNonSo) && (
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={chemIncludeNonSo}
+                    onChange={(e) => setChemIncludeNonSo(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                  />
+                  <span className="font-medium">
+                    รวมรายการไม่มี SO
+                    {!chemIncludeNonSo && chemicalSummary.skippedNonSoCount > 0
+                      ? ` (ซ่อนอยู่ ${chemicalSummary.skippedNonSoCount})`
+                      : ''}
+                  </span>
+                </label>
+              )}
+            </div>
+
+            {/* Clean Tabular Preview (Strictly No ท้อง / Pattern) */}
+            {chemicalSummary.rows.length === 0 ? (
+              <div className="py-5 px-4 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
+                ไม่พบรายการผลิตที่มี SO ในวันที่ {selectedDate}
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-slate-200 rounded-xl max-h-60 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-800 text-white sticky top-0">
+                    {chemCsvMode === 'minimal' ? (
+                      <tr>
+                        <th className="px-3 py-2 font-semibold">เลขที่ SO</th>
+                        <th className="px-3 py-2 text-right font-semibold">จำนวนเมตร (ม.)</th>
+                      </tr>
+                    ) : (
+                      <tr>
+                        <th className="px-3 py-2 text-center font-semibold">วันที่ผลิต</th>
+                        <th className="px-3 py-2 font-semibold">เลขที่ SO</th>
+                        <th className="px-3 py-2 text-right font-semibold">จำนวนเมตร (ม.)</th>
+                        <th className="px-3 py-2 text-center font-semibold">สายผลิต</th>
+                        <th className="px-3 py-2 text-center font-semibold">ใบงานที่รวม</th>
+                      </tr>
+                    )}
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {chemicalSummary.rows.map((row, idx) => (
+                      <tr
+                        key={`${row.date}-${row.soNumber}-${idx}`}
+                        className={idx % 2 === 1 ? 'bg-slate-50' : 'bg-white'}
+                      >
+                        {chemCsvMode === 'minimal' ? (
+                          <>
+                            <td className="px-3 py-1.5 font-mono font-bold text-slate-900">
+                              {row.soNumber}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums font-bold text-teal-800">
+                              {row.meters.toLocaleString('th-TH', {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="px-3 py-1.5 text-center font-mono tabular-nums text-slate-600">
+                              {row.date}
+                            </td>
+                            <td className="px-3 py-1.5 font-mono font-bold text-slate-900">
+                              {row.soNumber}
+                            </td>
+                            <td className="px-3 py-1.5 text-right font-mono tabular-nums font-bold text-teal-800">
+                              {row.meters.toLocaleString('th-TH', {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </td>
+                            <td className="px-3 py-1.5 text-center text-slate-600">
+                              {row.lineSummary}
+                            </td>
+                            <td className="px-3 py-1.5 text-center font-mono tabular-nums text-slate-500">
+                              {row.entryCount}
+                            </td>
+                          </>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="bg-amber-50 border-t border-amber-200 font-bold text-slate-900">
+                    {chemCsvMode === 'minimal' ? (
+                      <tr>
+                        <td className="px-3 py-2 text-right text-xs">
+                          รวมทั้งหมด ({chemicalSummary.uniqueSoCount} SO)
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-teal-900">
+                          {chemicalSummary.totalMeters.toLocaleString('th-TH', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}{' '}
+                          ม.
+                        </td>
+                      </tr>
+                    ) : (
+                      <tr>
+                        <td colSpan={2} className="px-3 py-2 text-right text-xs">
+                          รวมทั้งหมด ({chemicalSummary.rows.length} แถว / {chemicalSummary.uniqueSoCount} SO)
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-teal-900">
+                          {chemicalSummary.totalMeters.toLocaleString('th-TH', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}{' '}
+                          ม.
+                        </td>
+                        <td colSpan={2} className="px-3 py-2 text-center font-mono tabular-nums text-slate-600">
+                          {chemicalSummary.totalEntries} ใบงาน
+                        </td>
+                      </tr>
+                    )}
+                  </tfoot>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Collapsible Production Calendar */}
         {showCalendar && (
